@@ -717,10 +717,10 @@ const IMPLEMENTS = [
     name: 'Pá Carregadeira',
     power: 'RECOLHER ENTULHO',
     icon: 'ico_pa',
-    price: 0,
+    price: 1000,
     maxLevel: 5,
-    upCost: 15,
-    upStep: 10,
+    upCost: 150,
+    upStep: 100,
     desc: 'Caçamba 0,4 m³. Caindo em cima de um obstáculo, ela o recolhe e o obstáculo some. No chão não protege.'
   },
   {
@@ -728,10 +728,10 @@ const IMPLEMENTS = [
     name: 'Martelo Hidráulico',
     power: 'QUEBRAR OBSTÁCULOS',
     icon: 'ico_ma',
-    price: 60,
+    price: 1600,
     maxLevel: 10,
-    upCost: 20,
-    upStep: 10,
+    upCost: 200,
+    upStep: 100,
     desc: 'Martelete hidráulico. Acionado, vibra e quebra tudo que estiver à frente — menos areia. Recarga de 45 s.'
   }
 ];
@@ -747,32 +747,32 @@ const CUSTOM_TABS = [
 const CUSTOM_CATALOG = {
   paint: [
     { id: 'default',       name: 'Branco Arafer',   price: 0,  main: '#f1f4f8', shad: '#c8ced8', acc: '#f0821e', accShad: '#c46012', desc: 'Pintura original de fábrica da frota Arafer.' },
-    { id: 'cat_yellow',    name: 'Amarelo Obra',    price: 30, main: '#f5c428', shad: '#c99612', acc: '#282d38', accShad: '#161920', desc: 'Clássico amarelo pesado de canteiro com detalhes grafite.' },
-    { id: 'fire_red',      name: 'Vermelho Turbo',  price: 40, main: '#e53935', shad: '#a81d1d', acc: '#ffd23c', accShad: '#c48f12', desc: 'Vermelho vibrante de alta visibilidade com friso dourado.' },
-    { id: 'electric_blue', name: 'Azul Elétrico',   price: 45, main: '#2998ff', shad: '#1967bd', acc: '#f1f4f8', accShad: '#b8c4d4', desc: 'Azul esportivo brilhante com acabamento branco.' },
-    { id: 'tactical_green',name: 'Verde Trator',    price: 50, main: '#3fb950', shad: '#238036', acc: '#ffd23c', accShad: '#c48f12', desc: 'Verde máquina agrícola com detalhes amarelo-ouro.' },
-    { id: 'stealth_black', name: 'Preto Furtivo',   price: 65, main: '#343b49', shad: '#222732', acc: '#f0821e', accShad: '#b3530d', desc: 'Chassi fosco escuro com detalhes laranja Arafer.' },
-    { id: 'royal_purple',  name: 'Roxo Nitro',      price: 75, main: '#9b51e0', shad: '#6a2eb0', acc: '#56ccf2', accShad: '#2589b0', desc: 'Roxo metálico com friso azul ciano estiloso.' },
-    { id: 'hot_pink',      name: 'Rosa Choque',     price: 80, main: '#f4499b', shad: '#b5266c', acc: '#ffe078', accShad: '#cca32d', desc: 'Visual marcante impossível de não notar na corrida.' },
-    { id: 'chrome_silver', name: 'Prata Titânio',   price: 95, main: '#b8c4d4', shad: '#7f8ea3', acc: '#38bdf8', accShad: '#1a7fb3', desc: 'Acabamento aço escovado com toque azul metálico.' }
+    { id: 'cat_yellow',    name: 'Amarelo Obra',    price: 300, main: '#f5c428', shad: '#c99612', acc: '#282d38', accShad: '#161920', desc: 'Clássico amarelo pesado de canteiro com detalhes grafite.' },
+    { id: 'fire_red',      name: 'Vermelho Turbo',  price: 400, main: '#e53935', shad: '#a81d1d', acc: '#ffd23c', accShad: '#c48f12', desc: 'Vermelho vibrante de alta visibilidade com friso dourado.' },
+    { id: 'electric_blue', name: 'Azul Elétrico',   price: 450, main: '#2998ff', shad: '#1967bd', acc: '#f1f4f8', accShad: '#b8c4d4', desc: 'Azul esportivo brilhante com acabamento branco.' },
+    { id: 'tactical_green',name: 'Verde Trator',    price: 500, main: '#3fb950', shad: '#238036', acc: '#ffd23c', accShad: '#c48f12', desc: 'Verde máquina agrícola com detalhes amarelo-ouro.' },
+    { id: 'stealth_black', name: 'Preto Furtivo',   price: 650, main: '#343b49', shad: '#222732', acc: '#f0821e', accShad: '#b3530d', desc: 'Chassi fosco escuro com detalhes laranja Arafer.' },
+    { id: 'royal_purple',  name: 'Roxo Nitro',      price: 750, main: '#9b51e0', shad: '#6a2eb0', acc: '#56ccf2', accShad: '#2589b0', desc: 'Roxo metálico com friso azul ciano estiloso.' },
+    { id: 'hot_pink',      name: 'Rosa Choque',     price: 800, main: '#f4499b', shad: '#b5266c', acc: '#ffe078', accShad: '#cca32d', desc: 'Visual marcante impossível de não notar na corrida.' },
+    { id: 'chrome_silver', name: 'Prata Titânio',   price: 950, main: '#b8c4d4', shad: '#7f8ea3', acc: '#38bdf8', accShad: '#1a7fb3', desc: 'Acabamento aço escovado com toque azul metálico.' }
   ],
   wheel: [
     { id: 'default',     name: 'Pneu de Obra',     price: 0,   desc: 'Rodas originais reforçadas com cubo cinza e eixo laranja.' },
-    { id: 'sport',       name: 'Aro Esportivo',    price: 40,  desc: 'Pneu perfil baixo com calota prateada de 4 raios e cubo vermelho.' },
-    { id: 'gold_rim',    name: 'Aro Dourado',      price: 75,  desc: 'Rodas de liga leve dourada reluzente com faixa branca lateral.' },
-    { id: 'offroad',     name: 'Off-Road Lama',    price: 100, desc: 'Pneus cravudos agressivos com garras profundas e respingos de terra.' },
-    { id: 'flame_wheel', name: 'Roda Turbo Fogo',  price: 135, desc: 'Aro preto esportivo com raios flamejantes e faíscas na pista.' },
-    { id: 'neon_wheel',  name: 'Aro Neon Cyber',   price: 170, desc: 'Pneu carbono com anel LED ciano e rastro luminoso ao rodar.' },
-    { id: 'tracks',      name: 'Esteira Blindada', price: 220, desc: 'Transforma sua Bobcat em máquina de esteira contínua de aço!' }
+    { id: 'sport',       name: 'Aro Esportivo',    price: 400,  desc: 'Pneu perfil baixo com calota prateada de 4 raios e cubo vermelho.' },
+    { id: 'gold_rim',    name: 'Aro Dourado',      price: 750,  desc: 'Rodas de liga leve dourada reluzente com faixa branca lateral.' },
+    { id: 'offroad',     name: 'Off-Road Lama',    price: 1000, desc: 'Pneus cravudos agressivos com garras profundas e respingos de terra.' },
+    { id: 'flame_wheel', name: 'Roda Turbo Fogo',  price: 1350, desc: 'Aro preto esportivo com raios flamejantes e faíscas na pista.' },
+    { id: 'neon_wheel',  name: 'Aro Neon Cyber',   price: 1700, desc: 'Pneu carbono com anel LED ciano e rastro luminoso ao rodar.' },
+    { id: 'tracks',      name: 'Esteira Blindada', price: 2200, desc: 'Transforma sua Bobcat em máquina de esteira contínua de aço!' }
   ],
   skin: [
     { id: 'none',   name: 'Clássica',        price: 0,   full: false, desc: 'Sem adesivos extras — exibe sua pintura escolhida limpa.' },
-    { id: 'hazard', name: 'Faixa de Obra',   price: 45,  full: false, desc: 'Listras diagonais amarelo e preto + giroflex piscante no teto.' },
-    { id: 'racing', name: 'Faixa Turbo',     price: 65,  full: false, desc: 'Listra esportiva racing, vidro fumê e aerofólio traseiro.' },
-    { id: 'flames', name: 'Chamas da Obra',  price: 120, full: false, desc: 'Labaredas pixeladas lambendo a lateral + brasas ao acelerar.' },
-    { id: 'camo',   name: 'Camuflado',       price: 90,  full: true,  desc: 'Pintura camuflada tática completa com vidro escurecido.' },
-    { id: 'cyber',  name: 'Neon Cyber',      price: 160, full: true,  desc: 'Chassi grafite futurista com circuitos neon e visor ciano.' },
-    { id: 'gold',   name: 'Ouro Maciço VIP', price: 250, full: true,  desc: 'Bobcat folheada a ouro com brilho metálico e capacete VIP.' }
+    { id: 'hazard', name: 'Faixa de Obra',   price: 450,  full: false, desc: 'Listras diagonais amarelo e preto + giroflex piscante no teto.' },
+    { id: 'racing', name: 'Faixa Turbo',     price: 650,  full: false, desc: 'Listra esportiva racing, vidro fumê e aerofólio traseiro.' },
+    { id: 'flames', name: 'Chamas da Obra',  price: 1200, full: false, desc: 'Labaredas pixeladas lambendo a lateral + brasas ao acelerar.' },
+    { id: 'camo',   name: 'Camuflado',       price: 900,  full: true,  desc: 'Pintura camuflada tática completa com vidro escurecido.' },
+    { id: 'cyber',  name: 'Neon Cyber',      price: 1600, full: true,  desc: 'Chassi grafite futurista com circuitos neon e visor ciano.' },
+    { id: 'gold',   name: 'Ouro Maciço VIP', price: 2500, full: true,  desc: 'Bobcat folheada a ouro com brilho metálico e capacete VIP.' }
   ]
 };
 
