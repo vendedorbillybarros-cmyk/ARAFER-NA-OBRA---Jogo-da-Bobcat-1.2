@@ -61,6 +61,13 @@
   #hud .impl{font-size:.55em; letter-spacing:.2em; opacity:.5; margin-top:2px;}
   #hud .impl.on{opacity:.95; color:#b1600a;}
   body.night #hud .impl.on{color:var(--orange-lt);}
+  #hud .scoop-indicator{display:none; align-items:center; gap:5px; margin-top:3px; font-size:.48em; letter-spacing:.12em; opacity:.95;}
+  #hud .scoop-indicator.show{display:flex;}
+  #hud .scoop-bars{display:inline-flex; gap:3px;}
+  #hud .scoop-bars i{display:block; width:clamp(11px,2vw,18px); height:5px; border-radius:3px; background:rgba(37,48,63,.2); border:1px solid currentColor;}
+  #hud .scoop-bars i.ready{background:#f0821e; border-color:#f0821e; box-shadow:0 0 4px rgba(240,130,30,.55);}
+  body.night #hud .scoop-bars i{background:rgba(223,230,242,.2);}
+  body.night #hud .scoop-bars i.ready{background:var(--orange-lt); border-color:var(--orange-lt);}
   #hud .lbl{font-size:.62em; opacity:.62; letter-spacing:.22em;}
   body.night #hud{color:#dfe6f2; text-shadow:0 1px 0 rgba(0,0,0,.6);}
 
@@ -563,6 +570,7 @@
     <div class="left">
       <div><span class="lbl">pts</span> <span id="score">00000</span></div>
       <div class="impl"><span class="lbl">impl</span> <span id="implName">SEM IMPLEMENTO</span></div>
+      <div class="scoop-indicator" id="scoopIndicator" aria-label="Recolhidas restantes"><span class="scoop-bars" id="scoopBars"></span><span id="scoopCount">0/0</span></div>
     </div>
     <div class="right"><span class="lbl">rec</span> <span id="hi">00000</span></div>
   </div>
@@ -1545,7 +1553,7 @@ const IMPLEMENTS = [
     maxLevel: 5,
     upCost: 150,
     upStep: 100,
-    desc: 'Caçamba 0,4 m³. Caindo em cima de um obstáculo, ela o recolhe e o obstáculo some. No chão não protege.'
+    desc: 'Caçamba 0,4 m³. Recolhe 1 obstáculo por nível em cada partida ao cair em cima dele. No chão não protege.'
   },
   {
     id: 'martelo',
@@ -1652,6 +1660,7 @@ function ensureCustomDefaults() {
 }
 
 let coins = 0, ownedImpl = {}, equippedId = null, uiLock = false, bucketLoad = 0;
+let scoopUses = 0;                    // quantos obstáculos a pá já recolheu nesta partida
 let levels = {};
 let powerT = 0, powerCd = 0;          // martelo: tempo ativo / recarga
 let hammerTilt = 0;                   // 0 = virado pra baixo, 1 = virado pra frente
@@ -1944,6 +1953,7 @@ const upgradeCost = (id) => {
 };
 const powerDuration = () => 1 + (levelOf('martelo') - 1);      // 1s .. 10s
 const scoopPoints = () => 10 + (levelOf('pa') - 1) * 5;        // 10 .. 30 pts
+const scoopLimit = () => levelOf('pa');                         // nível 1 .. 5 = 1 .. 5 usos
 
 // ---------------- som ----------------
 let actx = null, muted = false;
@@ -2153,6 +2163,9 @@ const elHi = document.getElementById('hi');
 const elOverlay = document.getElementById('overlay');
 const elMute = document.getElementById('muteBtn');
 const elImpl = document.getElementById('implName');
+const elScoopIndicator = document.getElementById('scoopIndicator');
+const elScoopBars = document.getElementById('scoopBars');
+const elScoopCount = document.getElementById('scoopCount');
 const elToast = document.getElementById('toast');
 let toastT = null;
 function toast(msg, ms) {
@@ -2194,7 +2207,17 @@ function renderHUD() {
   const it = hasImpl() ? implById(equippedId) : null;
   elImpl.textContent = it ? it.name.toUpperCase() : 'SEM IMPLEMENTO';
   elImpl.classList.toggle('on', !!it);
-  if (it) elImpl.textContent = it.name.toUpperCase() + ' Nv' + levelOf(it.id);
+  if (it) {
+    elImpl.textContent = it.name.toUpperCase() + ' Nv' + levelOf(it.id);
+    if (it.id === 'pa') {
+      const restantes = Math.max(0, scoopLimit() - scoopUses);
+      const limite = scoopLimit();
+      elScoopIndicator.classList.add('show');
+      elScoopBars.innerHTML = Array.from({ length: limite }, (_, i) => '<i class="' + (i < restantes ? 'ready' : '') + '"></i>').join('');
+      elScoopCount.textContent = restantes + '/' + limite;
+    }
+  }
+  if (!it || it.id !== 'pa') elScoopIndicator.classList.remove('show');
   renderPower();
 }
 
@@ -2267,6 +2290,7 @@ function startGame(mpSeed) {
   bob.coyote = 0; bob.buffer = 0;
   spawnGap = 320; helmetTimer = 3.5;
   bucketLoad = 0;
+  scoopUses = 0;
   resetPower();
   bob.w = hasImpl() ? 48 : 40;   // sem caçamba a frente livre é menor
   lastMilestone = 0; shake = 0; flash = 0; nightTarget = 0; night = 0;
@@ -2274,7 +2298,7 @@ function startGame(mpSeed) {
   if (hasImpl()) {
     const it = implById(equippedId);
     toast(it.name + ' · ' + (equippedId === 'pa'
-      ? 'CAIA EM CIMA DO ENTUILHO PRA RECOLHER (+' + scoopPoints() + ')'
+      ? 'CAIA EM CIMA DO ENTULHO PRA RECOLHER · LIMITE ' + scoopLimit() + ' POR PARTIDA (+' + scoopPoints() + ')'
       : 'APERTE F PARA QUEBRAR (' + powerDuration() + 's · recarga 45s)'), 6000);
   }
   blip(520, 780, 0.12, 'square', 0.05);
@@ -2357,7 +2381,7 @@ function goHome() {
   obstacles = []; helmets = []; parts = []; pops = [];
   bob.y = GROUND_Y - 36; bob.vy = 0; bob.grounded = true; bob.dead = false;
   bob.coyote = 0; bob.buffer = 0;
-  bucketLoad = 0; resetPower();
+  bucketLoad = 0; scoopUses = 0; resetPower();
   shake = 0; flash = 0; nightTarget = 0; night = 0;
   blip(520, 330, 0.1, 'square', 0.04);
   showStart();
@@ -2496,7 +2520,7 @@ function update(dt) {
       // MARTELO ATIVO: quebra em vez de bater (areia não quebra)
       if (powerT > 0 && o.type !== 'sand') { breakObstacle(i, o); }
       // PODER DA PÁ: caindo em cima do obstáculo, recolhe em vez de bater
-      else if (hasImpl() && equippedId === 'pa' && !bob.grounded && bob.vy > 0) { scoop(i, o); }
+      else if (hasImpl() && equippedId === 'pa' && !bob.grounded && bob.vy > 0 && scoopUses < scoopLimit()) { scoop(i, o); }
       else { gameOver(); return; }
     }
   }
@@ -2537,8 +2561,10 @@ function hammerSweep() {
 
 function scoop(i, o) {
   obstacles.splice(i, 1);
+  scoopUses++;
   const pts = scoopPoints();
   score += pts;
+  renderHUD(); // atualiza imediatamente o contador de usos restantes
   bob.vy = -250; bob.grounded = false;   // repique ao recolher
   bucketLoad = 1.5;
   shake = Math.max(shake, 0.32);
@@ -3866,7 +3892,7 @@ function renderCustomThumbnails(root) {
 function powerLine(it) {
   if (!ownedImpl[it.id]) return it.power;
   if (it.id === 'martelo') return 'QUEBRA ' + powerDuration() + 'S &middot; RECARGA 45S';
-  return 'RECOLHE +' + scoopPoints() + ' PTS';
+  return 'RECOLHE ' + scoopLimit() + ' POR PARTIDA &middot; +' + scoopPoints() + ' PTS';
 }
 
 function pipsHTML(it) {
@@ -4348,7 +4374,9 @@ function showShop(forceTab, forceSubTab) {
         coins -= cost; levels[id] = levelOf(id) + 1;
         SFX.pick(); saveProgress(); showShop(); renderHUD();
         toast(it.name + ' agora no nível ' + levels[id] +
-          (id === 'martelo' ? ' · quebra por ' + powerDuration() + 's' : ' · +' + scoopPoints() + ' pts'), 3200);
+          (id === 'martelo'
+            ? ' · quebra por ' + powerDuration() + 's'
+            : ' · recolhe até ' + scoopLimit() + ' obstáculos por partida · +' + scoopPoints() + ' pts'), 3200);
       } else {
         blip(300, 180, 0.12, 'square', 0.05);
         toast('moedas insuficientes · faltam ' + Math.ceil(cost - coins), 2000);
