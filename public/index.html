@@ -605,12 +605,14 @@ window.ARAFER_FIREBASE_CONFIG = {
   storageBucket: "jogodabobcat.firebasestorage.app",
   messagingSenderId: "201111450827",
   appId: "1:201111450827:web:d54276dde81e88e1cc574e",
-  measurementId: "G-DCVNBXQNS8" // Opcional; reservado para Analytics, não ativado.
+  measurementId: "G-DCVNBXQNS8", // Opcional; reservado para Analytics, não ativado.
+  databaseURL: "https://jogodabobcat-default-rtdb.firebaseio.com" // URL do Realtime Database (não é a URL do console)
 };
 </script>
 <script src="https://www.gstatic.com/firebasejs/12.19.0/firebase-app-compat.js"></script>
 <script src="https://www.gstatic.com/firebasejs/12.19.0/firebase-auth-compat.js"></script>
 <script src="https://www.gstatic.com/firebasejs/12.19.0/firebase-firestore-compat.js"></script>
+<script src="https://www.gstatic.com/firebasejs/12.19.0/firebase-database-compat.js"></script>
 <script>
 /* =====================================================================
    ADAPTADOR FIREBASE — Arafer na Obra
@@ -625,6 +627,8 @@ window.ARAFER_FIREBASE_CONFIG = {
     ready: false,
     auth: null,
     db: null,
+    rtdb: null,
+    mpEnabled: false,
     serverClockOffset: 0,
     lastError: null
   };
@@ -636,6 +640,10 @@ window.ARAFER_FIREBASE_CONFIG = {
     firebase.initializeApp(cfg);
     AF.auth = firebase.auth();
     AF.db = firebase.firestore();
+    if (cfg.databaseURL && firebase.database) {
+      try { AF.rtdb = firebase.database(); AF.mpEnabled = true; }
+      catch (e) { AF.rtdb = null; AF.mpEnabled = false; }
+    }
     try {
       AF.db.enablePersistence({ synchronizeTabs: true }).catch(function () { /* multi-aba / navegador sem IndexedDB */ });
     } catch (e) { /* persistence opcional */ }
@@ -793,7 +801,7 @@ window.ARAFER_FIREBASE_CONFIG = {
         bestDistance: Math.max(Math.floor(old.bestDistance || 0), distance),
         bestScore: Math.max(Math.floor(old.bestScore || 0), score),
         races: Math.floor(old.races || 0) + 1,
-        wins: Math.floor(old.wins || 0),
+        wins: Math.floor(old.wins || 0) + (run.win ? 1 : 0),
         bestImpl: isNewDist ? (run.impl || null) : (old.bestImpl || run.impl || null),
         lastImpl: run.impl || null,
         custom: run.custom || old.custom || {},
@@ -945,6 +953,370 @@ window.ARAFER_FIREBASE_CONFIG = {
       return { ok: false };
     }
   };
+  // ===================== MULTIPLAYER (Firebase Realtime Database) =====================
+  // Salas, lobby e estado da corrida em tempo real. O Firestore continua cuidando
+  // de contas, progresso e ranking; o Realtime Database cuida da partida ao vivo.
+  AF.mp = (function () {
+    var COLORS = ['#f0821e', '#38bdf8', '#4ade80', '#facc15'];
+    var CODE_CHARS = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+    var roomCode = null, roomRef = null, metaRef = null, playersRef = null, liveRef = null, myPlayerRef = null;
+    var offs = [];
+    var currentMeta = null, currentPlayers = {}, currentLive = {};
+    var lastStartRaceId = null, lastOverRaceId = null, recordedRaceId = null;
+    var connectedRef = null, connectedOff = null;
+
+    function emit(msg) { if (window.mp && window.mp.handleMessage) window.mp.handleMessage(msg); }
+    function fail(message) { emit({ type: 'error', message: message }); }
+    function sv() { return firebase.database.ServerValue.TIMESTAMP; }
+    function uid() { return AF.uid(); }
+    function accountName() {
+      try { return (window.araferConta && window.araferConta.state && window.araferConta.state.user) || null; }
+      catch (e) { return null; }
+    }
+    function genCode() {
+      var s = '';
+      for (var i = 0; i < 5; i++) s += CODE_CHARS.charAt(Math.floor(Math.random() * CODE_CHARS.length));
+      return s;
+    }
+    function initialPlayer(id, name, impl, custom, isHost, color) {
+      return {
+        uid: id, name: name || 'Operador', color: color || COLORS[0],
+        impl: impl || null, custom: custom || {},
+        ready: !!isHost, isHost: !!isHost, connected: true, disconnected: false,
+        finished: false, alive: true, distance: 0, score: 0, joinedAt: sv()
+      };
+    }
+    function initialLive() { return { distance: 0, score: 0, y: 0, duck: false, alive: true, ts: sv() }; }
+    function playersArray(players) {
+      return Object.keys(players || {}).map(function (id) {
+        var p = players[id] || {};
+        return {
+          id: id, uid: id, name: p.name || 'Operador', color: p.color || COLORS[0],
+          ready: !!p.ready, isHost: !!p.isHost, impl: p.impl || null, custom: p.custom || null,
+          distance: Math.floor(p.distance || 0), score: Math.floor(p.score || 0),
+          alive: p.alive !== false, disconnected: !!p.disconnected, finished: !!p.finished,
+          joinedAt: p.joinedAt || 0
+        };
+      }).sort(function (a, b) { return (a.joinedAt || 0) - (b.joinedAt || 0); });
+    }
+    function cleanup() {
+      offs.forEach(function (off) { try { off(); } catch (e) { } });
+      offs = [];
+      if (myPlayerRef) { try { myPlayerRef.onDisconnect().cancel(); } catch (e) { } }
+      if (connectedRef && connectedOff) { try { connectedRef.off('value', connectedOff); } catch (e) { } }
+      connectedRef = null; connectedOff = null;
+      roomCode = null; roomRef = metaRef = playersRef = liveRef = myPlayerRef = null;
+      currentMeta = null; currentPlayers = {}; currentLive = {};
+      lastStartRaceId = null; lastOverRaceId = null;
+    }
+    function buildRanking() {
+      var arr = playersArray(currentPlayers).map(function (p) {
+        var live = currentLive[p.id] || {};
+        var distance = p.finished ? p.distance : Math.floor(live.distance || p.distance || 0);
+        var score = p.finished ? p.score : Math.floor(live.score || p.score || 0);
+        return Object.assign({}, p, { distance: distance, score: score });
+      });
+      arr.sort(function (a, b) {
+        return (b.distance - a.distance) || (b.score - a.score) || ((a.joinedAt || 0) - (b.joinedAt || 0));
+      });
+      return arr;
+    }
+    function recordSelfRun(ranking) {
+      var id = uid();
+      if (!id || !currentMeta || recordedRaceId === currentMeta.raceId) return;
+      var me = ranking.find(function (r) { return r.id === id; });
+      if (!me) return;
+      recordedRaceId = currentMeta.raceId;
+      var win = !!(ranking[0] && ranking[0].id === id);
+      AF.recordRun({
+        distance: me.distance, score: me.score, impl: me.impl, custom: me.custom,
+        name: accountName() || me.name, win: win
+      }).catch(function () { /* offline: progresso local já foi salvo pelo jogo */ });
+    }
+    function maybeFinalize() {
+      if (!currentMeta || currentMeta.status !== 'playing') return;
+      var ids = Object.keys(currentPlayers || {});
+      if (!ids.length) return;
+      var allDone = ids.every(function (id) {
+        var p = currentPlayers[id] || {};
+        return p.finished || p.disconnected;
+      });
+      if (!allDone) return;
+      metaRef.transaction(function (meta) {
+        if (!meta || meta.status !== 'playing') return;
+        meta.status = 'finished';
+        meta.updatedAt = sv();
+        return meta;
+      });
+    }
+    function cleanupDisconnectedLobby() {
+      if (!roomRef || !currentMeta || currentMeta.status !== 'lobby') return;
+      var hasDisconnected = Object.keys(currentPlayers || {}).some(function (id) { return currentPlayers[id] && currentPlayers[id].disconnected; });
+      if (!hasDisconnected) return;
+      roomRef.transaction(function (cur) {
+        if (!cur || !cur.meta || cur.meta.status !== 'lobby') return;
+        var players = cur.players || {};
+        var live = cur.live || {};
+        var changed = false;
+        Object.keys(players).forEach(function (id) {
+          if (players[id] && players[id].disconnected) { delete players[id]; delete live[id]; changed = true; }
+        });
+        if (!changed) return;
+        var ids = Object.keys(players);
+        if (!ids.length) return null;
+        if (!players[cur.meta.hostUid]) {
+          cur.meta.hostUid = ids[0];
+          ids.forEach(function (id) { players[id].isHost = (id === ids[0]); });
+        }
+        if (players[cur.meta.hostUid]) players[cur.meta.hostUid].ready = true;
+        cur.players = players; cur.live = live; cur.meta.updatedAt = sv();
+        return cur;
+      });
+    }
+    function handleMeta() {
+      if (!currentMeta) return;
+      var status = currentMeta.status;
+      if (status === 'playing') {
+        if (currentMeta.raceId !== lastStartRaceId) {
+          lastStartRaceId = currentMeta.raceId;
+          emit({ type: 'game_start', seed: currentMeta.seed, players: playersArray(currentPlayers) });
+        }
+      } else if (status === 'lobby') {
+        emit({ type: 'room_update', players: playersArray(currentPlayers), backToLobby: true });
+        cleanupDisconnectedLobby();
+      } else if (status === 'finished') {
+        if (currentMeta.raceId !== lastOverRaceId) {
+          lastOverRaceId = currentMeta.raceId;
+          var ranking = buildRanking();
+          emit({ type: 'race_over', ranking: ranking, leaderboardUpdates: {}, totalRaces: 0 });
+          recordSelfRun(ranking);
+        }
+      }
+    }
+    function handlePlayers() {
+      if (!currentMeta) return;
+      if (currentMeta.status === 'lobby') {
+        emit({ type: 'room_update', players: playersArray(currentPlayers), backToLobby: false });
+        cleanupDisconnectedLobby();
+      } else if (currentMeta.status === 'playing') {
+        emit({ type: 'room_update', players: playersArray(currentPlayers), backToLobby: false });
+        maybeFinalize();
+      }
+    }
+    function handleLiveChild(snap) {
+      var id = snap.key;
+      currentLive[id] = snap.val() || {};
+      if (id === uid()) return;
+      var v = currentLive[id];
+      emit({ type: 'player_state', id: id, distance: v.distance || 0, score: v.score || 0, y: v.y || 0, duck: !!v.duck, alive: v.alive !== false, impl: (currentPlayers[id] || {}).impl || null, custom: (currentPlayers[id] || {}).custom || null });
+      if (v.alive === false) emit({ type: 'player_died', id: id, distance: v.distance || 0 });
+    }
+    function subscribe(code) {
+      roomCode = code;
+      roomRef = AF.rtdb.ref('mpRooms/' + code);
+      metaRef = roomRef.child('meta');
+      playersRef = roomRef.child('players');
+      liveRef = roomRef.child('live');
+      myPlayerRef = playersRef.child(uid());
+
+      var mcb = metaRef.on('value', function (snap) { currentMeta = snap.val() || {}; handleMeta(); }, function () { fail('Conexão com a sala perdida.'); });
+      offs.push(function () { metaRef.off('value', mcb); });
+      var pcb = playersRef.on('value', function (snap) { currentPlayers = snap.val() || {}; handlePlayers(); }, function () { fail('Conexão com a sala perdida.'); });
+      offs.push(function () { playersRef.off('value', pcb); });
+      var ladd = liveRef.on('child_added', handleLiveChild);
+      offs.push(function () { liveRef.off('child_added', ladd); });
+      var lchg = liveRef.on('child_changed', handleLiveChild);
+      offs.push(function () { liveRef.off('child_changed', lchg); });
+
+      connectedRef = AF.rtdb.ref('.info/connected');
+      connectedOff = connectedRef.on('value', function (snap) {
+        if (snap.val() === true && myPlayerRef) {
+          myPlayerRef.onDisconnect().update({ connected: false, disconnected: true });
+          myPlayerRef.update({ connected: true, disconnected: false });
+        }
+      });
+    }
+    async function createRoom(msg) {
+      if (!AF.mpEnabled) return fail('Realtime Database não configurado. Cole a databaseURL no index.html (veja o guia).');
+      var id = uid();
+      if (!id) return fail('Entre com Google para jogar online.');
+      var name = msg.name || accountName() || 'Operador';
+      for (var attempt = 0; attempt < 6; attempt++) {
+        var code = genCode();
+        var ref = AF.rtdb.ref('mpRooms/' + code);
+        var players = {}; players[id] = initialPlayer(id, name, msg.impl, msg.custom, true, COLORS[0]);
+        var live = {}; live[id] = initialLive();
+        var roomData = {
+          meta: { code: code, hostUid: id, status: 'lobby', seed: null, raceId: 0, createdAt: sv(), updatedAt: sv() },
+          players: players, live: live
+        };
+        var res = await ref.transaction(function (cur) { if (cur) return; return roomData; });
+        if (res.committed) {
+          subscribe(code);
+          emit({ type: 'room_joined', code: code, selfId: id, players: playersArray(players) });
+          return;
+        }
+      }
+      fail('Não foi possível criar uma sala agora. Tente novamente.');
+    }
+    async function joinRoom(msg) {
+      if (!AF.mpEnabled) return fail('Realtime Database não configurado. Cole a databaseURL no index.html (veja o guia).');
+      var id = uid();
+      if (!id) return fail('Entre com Google para jogar online.');
+      var code = String(msg.code || '').trim().toUpperCase();
+      if (!code) return fail('Digite o código da sala.');
+      var name = msg.name || accountName() || 'Operador';
+      var joinError = null;
+      var ref = AF.rtdb.ref('mpRooms/' + code);
+      var res = await ref.transaction(function (cur) {
+        if (!cur) { joinError = 'Sala não encontrada. Confira o código.'; return; }
+        var meta = cur.meta || {};
+        if (meta.status !== 'lobby') { joinError = 'Esta sala já está em corrida ou encerrada.'; return; }
+        var players = cur.players || {};
+        var ids = Object.keys(players);
+        if (players[id]) {
+          players[id].connected = true;
+          players[id].disconnected = false;
+        } else {
+          if (ids.length >= 4) { joinError = 'Sala cheia (máximo 4 jogadores).'; return; }
+          players[id] = initialPlayer(id, name, msg.impl, msg.custom, false, COLORS[ids.length % COLORS.length]);
+        }
+        cur.players = players;
+        cur.live = cur.live || {};
+        if (!cur.live[id]) cur.live[id] = initialLive();
+        meta.updatedAt = sv();
+        cur.meta = meta;
+        return cur;
+      });
+      if (!res.committed) return fail(joinError || 'Não foi possível entrar na sala.');
+      var val = res.snapshot.val() || {};
+      subscribe(code);
+      emit({ type: 'room_joined', code: code, selfId: id, players: playersArray(val.players || {}) });
+    }
+    function toggleReady() {
+      var id = uid();
+      if (!myPlayerRef || !id) return;
+      var me = currentPlayers[id] || {};
+      myPlayerRef.update({ ready: !me.ready });
+    }
+    function startGame() {
+      var id = uid();
+      if (!roomRef || !currentMeta || currentMeta.hostUid !== id) return fail('Apenas o host pode iniciar a corrida.');
+      var players = playersArray(currentPlayers);
+      if (!players.length) return fail('Nenhum jogador na sala.');
+      if (!players.every(function (p) { return p.ready; })) return fail('Todos os jogadores precisam estar prontos.');
+      var seed = Math.floor(Math.random() * 1000000000);
+      var raceId = Date.now();
+      var updates = {};
+      updates['meta/status'] = 'playing';
+      updates['meta/seed'] = seed;
+      updates['meta/raceId'] = raceId;
+      updates['meta/updatedAt'] = sv();
+      players.forEach(function (p) {
+        updates['players/' + p.id + '/finished'] = false;
+        updates['players/' + p.id + '/disconnected'] = false;
+        updates['players/' + p.id + '/alive'] = true;
+        updates['players/' + p.id + '/distance'] = 0;
+        updates['players/' + p.id + '/score'] = 0;
+        updates['live/' + p.id] = initialLive();
+      });
+      roomRef.update(updates);
+    }
+    function sendState(obj) {
+      var id = uid();
+      if (!liveRef || !id) return;
+      liveRef.child(id).update({
+        distance: Math.floor(obj.distance || 0),
+        score: Math.floor(obj.score || 0),
+        y: Math.round(obj.y || 0),
+        duck: !!obj.duck,
+        alive: obj.alive !== false,
+        ts: sv()
+      });
+    }
+    function playerDied(obj) {
+      var id = uid();
+      if (!myPlayerRef || !id) return;
+      var distance = Math.floor(obj.distance || 0);
+      var score = Math.floor(obj.score || 0);
+      if (liveRef) liveRef.child(id).update({ alive: false, distance: distance, score: score, ts: sv() });
+      myPlayerRef.update({ finished: true, alive: false, distance: distance, score: score, finishedAt: sv() })
+        .then(function () { maybeFinalize(); })
+        .catch(function () { });
+    }
+    function backToLobby() {
+      if (!roomRef) return;
+      roomRef.transaction(function (cur) {
+        if (!cur) return;
+        var players = cur.players || {};
+        var live = cur.live || {};
+        Object.keys(players).forEach(function (id) {
+          if (players[id] && players[id].disconnected) {
+            delete players[id]; delete live[id];
+          } else if (players[id]) {
+            players[id].ready = false;
+            players[id].finished = false;
+            players[id].disconnected = false;
+            players[id].alive = true;
+            players[id].distance = 0;
+            players[id].score = 0;
+            live[id] = initialLive();
+          }
+        });
+        var ids = Object.keys(players);
+        if (!ids.length) return null;
+        cur.players = players; cur.live = live;
+        cur.meta = cur.meta || {};
+        cur.meta.status = 'lobby';
+        cur.meta.seed = null;
+        cur.meta.updatedAt = sv();
+        if (!players[cur.meta.hostUid]) {
+          cur.meta.hostUid = ids[0];
+          ids.forEach(function (id) { players[id].isHost = (id === ids[0]); });
+        }
+        if (players[cur.meta.hostUid]) players[cur.meta.hostUid].ready = true;
+        return cur;
+      });
+    }
+    function leave() {
+      var id = uid();
+      if (!roomRef || !id) { cleanup(); return; }
+      if (myPlayerRef) { try { myPlayerRef.onDisconnect().cancel(); } catch (e) { } }
+      roomRef.transaction(function (cur) {
+        if (!cur) return;
+        var players = cur.players || {};
+        var live = cur.live || {};
+        delete players[id]; delete live[id];
+        var ids = Object.keys(players);
+        if (!ids.length) return null;
+        cur.players = players; cur.live = live;
+        cur.meta = cur.meta || {};
+        if (cur.meta.hostUid === id) {
+          cur.meta.hostUid = ids[0];
+          ids.forEach(function (pid) { players[pid].isHost = (pid === ids[0]); });
+        }
+        if (players[cur.meta.hostUid]) players[cur.meta.hostUid].ready = true;
+        cur.meta.updatedAt = sv();
+        return cur;
+      }).then(function () { cleanup(); }).catch(function () { cleanup(); });
+    }
+    function send(obj) {
+      if (!obj || !obj.type) return;
+      if (!AF.mpEnabled && obj.type !== 'leave') return fail('Realtime Database não configurado. Veja o guia para ativar o multiplayer.');
+      switch (obj.type) {
+        case 'create_room': createRoom(obj); break;
+        case 'join_room': joinRoom(obj); break;
+        case 'toggle_ready': toggleReady(); break;
+        case 'start_game': startGame(); break;
+        case 'state': sendState(obj); break;
+        case 'died': playerDied(obj); break;
+        case 'back_to_lobby': backToLobby(); break;
+        case 'leave': leave(); break;
+      }
+    }
+    return { send: send, leave: leave };
+  })();
+
 })();
 
 </script>
@@ -4716,7 +5088,6 @@ else window.addEventListener('DOMContentLoaded', boot);
 
   const mp = {
     enabled: false,
-    ws: null,
     selfId: null,
     roomCode: null,
     status: 'idle', // idle | lobby | playing | finished
@@ -4745,12 +5116,8 @@ else window.addEventListener('DOMContentLoaded', boot);
     // Chamado quando o jogador entra ou sai da conta
     onAccountChange(username) {
       if (!username) {
-        if (this.ws) { try { this.ws.close(); } catch (e) { } this.ws = null; }
-        this.enabled = false;
-        this.status = 'idle';
-        this._screen = null;
+        this.leaveRoom();
         this.errorMsg = '';
-        if (typeof mpHud !== 'undefined' && mpHud) mpHud.classList.remove('show');
       }
     },
     leaveRoomForAccountChange() { this.onAccountChange(null); },
@@ -4777,34 +5144,27 @@ else window.addEventListener('DOMContentLoaded', boot);
     },
 
     connect(onOpen) {
-      if (this.ws && this.ws.readyState === 1) {
-        if (onOpen) onOpen();
+      if (!window.AraFirebase || !AraFirebase.mpEnabled) {
+        this.errorMsg = 'Realtime Database não configurado. Cole a databaseURL no index.html (veja o guia).';
+        this.openMenu();
         return;
       }
-      if (this.ws && this.ws.readyState === 0) {
-        this.ws.addEventListener('open', onOpen, { once: true });
-        return;
-      }
-      const proto = location.protocol === 'https:' ? 'wss://' : 'ws://';
-      this.ws = new WebSocket(proto + location.host);
-      this.ws.onopen = () => { if (onOpen) onOpen(); };
-      this.ws.onmessage = (ev) => {
-        let msg;
-        try { msg = JSON.parse(ev.data); } catch { return; }
-        this.handleMessage(msg);
-      };
-      this.ws.onclose = () => {
-        if (this.enabled && this.status !== 'idle') {
-          this.errorMsg = 'Conexão perdida com o servidor.';
-          if (this.status === 'lobby') this.showLobby();
-        }
-      };
+      if (onOpen) onOpen();
     },
 
     send(obj) {
-      if (this.ws && this.ws.readyState === 1) {
-        this.ws.send(JSON.stringify(obj));
-      }
+      if (window.AraFirebase && AraFirebase.mp) AraFirebase.mp.send(obj);
+    },
+
+    leaveRoom() {
+      if (window.AraFirebase && AraFirebase.mp) AraFirebase.mp.leave();
+      this.enabled = false;
+      this.status = 'idle';
+      this._screen = null;
+      this.roomCode = null;
+      this.players = [];
+      this.opponents.clear();
+      if (typeof mpHud !== 'undefined' && mpHud) mpHud.classList.remove('show');
     },
 
     handleMessage(msg) {
@@ -4893,19 +5253,23 @@ else window.addEventListener('DOMContentLoaded', boot);
             '<button type="button" id="mpLogin" class="acc-chip-btn">ENTRAR COM GOOGLE</button>' +
           '</div>';
 
-      const playHTML =
+      const mpReady = !!(window.AraFirebase && AraFirebase.mpEnabled);
+      const canPlay = mpReady && logged;
+      const setupBox = mpReady ? '' :
         '<div class="mp-soon-box">' +
-          '<b>Multiplayer online em breve</b>' +
-          '<span>As salas de corrida serão conectadas ao Firebase na próxima etapa. Enquanto isso, suas partidas solo já valem para o ranking global!</span>' +
-        '</div>' +
+          '<b>Multiplayer quase lá</b>' +
+          '<span>Falta colar a URL do <b>Realtime Database</b> no <b>index.html</b> (campo <b>databaseURL</b>) e publicar as regras do arquivo <b>database.rules.json</b>. Veja o guia.</span>' +
+        '</div>';
+      const playHTML =
+        setupBox +
         '<div class="row-btns center" style="margin-bottom:12px;">' +
-          '<button id="mpCreate" class="btn" disabled>CRIAR SALA (HOST)</button>' +
+          '<button id="mpCreate" class="btn"' + (canPlay ? '' : ' disabled') + '>CRIAR SALA (HOST)</button>' +
         '</div>' +
         '<div class="mp-field">' +
           '<label>Ou entrar com c&oacute;digo da sala</label>' +
           '<div class="mp-join-row">' +
-            '<input id="mpCode" class="mp-input" maxlength="6" placeholder="EX: A1B2C" disabled>' +
-            '<button id="mpJoin" class="btn" disabled>ENTRAR</button>' +
+            '<input id="mpCode" class="mp-input" maxlength="6" placeholder="EX: A1B2C"' + (canPlay ? '' : ' disabled') + '>' +
+            '<button id="mpJoin" class="btn"' + (canPlay ? '' : ' disabled') + '>ENTRAR</button>' +
           '</div>' +
         '</div>';
 
@@ -5235,10 +5599,7 @@ else window.addEventListener('DOMContentLoaded', boot);
       if (btnStart) btnStart.onclick = () => this.send({ type: 'start_game' });
 
       document.getElementById('mpLeave').onclick = () => {
-        if (this.ws) { this.ws.close(); this.ws = null; }
-        this.enabled = false;
-        this.status = 'idle';
-        this._screen = null;
+        this.leaveRoom();
         showStart();
       };
     },
@@ -5288,6 +5649,12 @@ else window.addEventListener('DOMContentLoaded', boot);
           '<span>' + badgeTxt + '</span>' +
           '<span>Posi&ccedil;&atilde;o Mundial: <b>#' + myUpdate.distRank + '</b> (' + fmtNum(myUpdate.bestDistance) + 'm)</span>' +
           '</div>';
+      } else if (window.AraFirebase && AraFirebase.enabled && accState.user) {
+        globalBannerHtml =
+          '<div class="mp-global-banner">' +
+          '<span>&#9729; RESULTADO SALVO NO RANKING GLOBAL</span>' +
+          '<span>Veja sua posi&ccedil;&atilde;o mundial no leaderboard &#127942;</span>' +
+          '</div>';
       }
 
       showOverlay(
@@ -5309,10 +5676,7 @@ else window.addEventListener('DOMContentLoaded', boot);
         this.showLobby();
       };
       document.getElementById('mpExit').onclick = () => {
-        if (this.ws) { this.ws.close(); this.ws = null; }
-        this.enabled = false;
-        this.status = 'idle';
-        this._screen = null;
+        this.leaveRoom();
         showStart();
       };
       document.getElementById('mpRaceLb').onclick = () => {
@@ -5394,5 +5758,6 @@ else window.addEventListener('DOMContentLoaded', boot);
 })();
 </script>
 
-</body>
+<script type="module" src="https://static.cloudflareinsights.com/beacon.min.js/vce701823e78c4301a35b7e07294d87301792088814092" integrity="sha512-UKNk8GbxkABxKcXYuLkO16EleLGUkcvJWtpSNmExE0Too3ZaFAxTscNWEc1OdAv5/BikHawapSCaiD2XCmp+Bw==" data-cf-beacon='{"version":"2024.11.0","token":"1954b47c125f43f8b4338b3c4f804e4f","spa":2}' crossorigin="anonymous"></script>
+<script>(function(){function c(){var b=a.contentDocument||(a.contentWindow&&a.contentWindow.document);if(b){var d=b.createElement('script');d.innerHTML="window.__CF$cv$params={r:'a6335f2f382f00f6',t:'MTc5NjE0MTUyOQ=='};var l=window.parent.location,o;try{o=new URL(l.origin).origin}catch(e){try{o=new URL(new URL(l.href).origin).origin}catch(e){o=''}}var u='/cdn-cgi/challenge-platform/scripts/jsd/main.js?ray=a6335f2f382f00f6',a=document.createElement('script');a.src=o?new URL(u,o).href:u;document.getElementsByTagName('head')[0].appendChild(a);";b.getElementsByTagName('head')[0].appendChild(d)}}if(document.body){var a=document.createElement('iframe');a.height=1;a.width=1;a.style.position='absolute';a.style.top=0;a.style.left=0;a.style.border='none';a.style.visibility='hidden';document.body.appendChild(a);if('loading'!==document.readyState)c();else if(window.addEventListener)document.addEventListener('DOMContentLoaded',c);else{var e=document.onreadystatechange||function(){};document.onreadystatechange=function(b){e(b);'loading'!==document.readyState&&(document.onreadystatechange=e,c())}}}})();</script></body>
 </html>
