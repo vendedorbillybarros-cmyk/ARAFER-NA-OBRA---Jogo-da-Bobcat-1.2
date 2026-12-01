@@ -590,6 +590,365 @@
 
 <div class="hazard" style="margin-top:18px; max-width:1440px"></div>
 
+<!-- ===================== FIREBASE (Google) =====================
+     Projeto: jogodabobcat
+     Configuração Web fornecida pelo console do Firebase.
+     O login Google, as regras e os domínios autorizados são
+     configurados no console; esta configuração identifica o app.
+     Analytics não é carregado: não é necessário para o jogo.
+================================================================ -->
+<script>
+window.ARAFER_FIREBASE_CONFIG = {
+  apiKey: "AIzaSyBfOm1vyZqnyZejSJpOc-KH66qghBsjRYg",
+  authDomain: "jogodabobcat.firebaseapp.com",
+  projectId: "jogodabobcat",
+  storageBucket: "jogodabobcat.firebasestorage.app",
+  messagingSenderId: "201111450827",
+  appId: "1:201111450827:web:d54276dde81e88e1cc574e",
+  measurementId: "G-DCVNBXQNS8" // Opcional; reservado para Analytics, não ativado.
+};
+</script>
+<script src="https://www.gstatic.com/firebasejs/12.19.0/firebase-app-compat.js"></script>
+<script src="https://www.gstatic.com/firebasejs/12.19.0/firebase-auth-compat.js"></script>
+<script src="https://www.gstatic.com/firebasejs/12.19.0/firebase-firestore-compat.js"></script>
+<script>
+/* =====================================================================
+   ADAPTADOR FIREBASE — Arafer na Obra
+   Auth (Google) + Firestore (contas, progresso, ranking, compras).
+   Se o firebaseConfig estiver vazio, o jogo continua 100% local.
+   ===================================================================== */
+(function () {
+  var cfg = window.ARAFER_FIREBASE_CONFIG || {};
+  var hasCfg = !!(cfg.apiKey && cfg.projectId && String(cfg.apiKey).indexOf('COLE') !== 0);
+  var AF = {
+    enabled: !!(hasCfg && window.firebase && firebase.initializeApp),
+    ready: false,
+    auth: null,
+    db: null,
+    serverClockOffset: 0,
+    lastError: null
+  };
+  window.AraFirebase = AF;
+
+  if (!AF.enabled) { AF.ready = true; return; }
+
+  try {
+    firebase.initializeApp(cfg);
+    AF.auth = firebase.auth();
+    AF.db = firebase.firestore();
+    try {
+      AF.db.enablePersistence({ synchronizeTabs: true }).catch(function () { /* multi-aba / navegador sem IndexedDB */ });
+    } catch (e) { /* persistence opcional */ }
+    AF.ready = true;
+  } catch (e) {
+    AF.lastError = e;
+    AF.enabled = false;
+    AF.ready = true;
+    return;
+  }
+
+  function ts() { return firebase.firestore.FieldValue.serverTimestamp(); }
+  function inc(n) { return firebase.firestore.FieldValue.increment(n); }
+  function toMillis(v) {
+    if (!v) return 0;
+    if (typeof v === 'number') return v;
+    if (v.toMillis) return v.toMillis();
+    if (v.seconds) return v.seconds * 1000;
+    return 0;
+  }
+  AF.toMillis = toMillis;
+  AF.now = function () { return Date.now() + AF.serverClockOffset; };
+  AF.currentUser = function () { return AF.auth ? AF.auth.currentUser : null; };
+  AF.uid = function () { var u = AF.currentUser(); return u ? u.uid : null; };
+
+  AF.authReady = function () {
+    return new Promise(function (resolve) {
+      if (!AF.auth) { resolve(null); return; }
+      var unsub = AF.auth.onAuthStateChanged(function (u) { unsub(); resolve(u); });
+    });
+  };
+
+  function mapAuthError(e) {
+    var code = e && e.code || '';
+    if (code === 'auth/popup-closed-by-user' || code === 'auth/cancelled-popup-request') return 'Login com Google cancelado.';
+    if (code === 'auth/popup-blocked') return 'O navegador bloqueou a janela do Google. Tentando redirecionar…';
+    if (code === 'auth/unauthorized-domain') return 'Este domínio não está autorizado no Firebase. Adicione o domínio em Authentication → Settings → Authorized domains.';
+    if (code === 'auth/operation-not-allowed') return 'Ative o provedor Google em Authentication → Sign-in method.';
+    if (code === 'auth/network-request-failed') return 'Sem conexão com o Firebase. Verifique sua internet.';
+    return (e && e.message) || 'Não foi possível entrar com Google agora.';
+  }
+  AF.mapAuthError = mapAuthError;
+
+  AF.signInWithGoogle = async function () {
+    if (!AF.enabled) return { ok: false, error: 'Firebase não configurado.' };
+    var provider = new firebase.auth.GoogleAuthProvider();
+    provider.setCustomParameters({ prompt: 'select_account' });
+    try {
+      var res = await AF.auth.signInWithPopup(provider);
+      return { ok: true, user: res.user };
+    } catch (e) {
+      var code = e && e.code || '';
+      if (code === 'auth/popup-blocked' || code === 'auth/operation-not-supported-in-this-environment' || code === 'auth/internal-error') {
+        try { await AF.auth.signInWithRedirect(provider); return { ok: true, redirect: true }; }
+        catch (e2) { return { ok: false, error: mapAuthError(e2) }; }
+      }
+      return { ok: false, error: mapAuthError(e) };
+    }
+  };
+
+  AF.finishRedirect = async function () {
+    if (!AF.enabled) return { ok: false };
+    try {
+      var res = await AF.auth.getRedirectResult();
+      if (res && res.user) return { ok: true, user: res.user };
+      return { ok: false };
+    } catch (e) { return { ok: false, error: mapAuthError(e) }; }
+  };
+
+  AF.signOut = function () { return AF.auth ? AF.auth.signOut() : Promise.resolve(); };
+
+  AF.loadPlayer = async function (uid) {
+    var snap = await AF.db.collection('players').doc(uid).get();
+    return snap.exists ? snap.data() : null;
+  };
+  AF.loadProfile = async function (uid) {
+    var snap = await AF.db.collection('profiles').doc(uid).get();
+    return snap.exists ? snap.data() : null;
+  };
+
+  AF.validName = function (name) { return /^[A-Za-z0-9_]{3,16}$/.test(name || ''); };
+
+  // Cria (ou completa) a conta no Firestore: nome único + progresso + perfil público.
+  AF.ensureProfile = async function (name, progress) {
+    var user = AF.currentUser();
+    if (!user) throw new Error('not-signed-in');
+    if (!AF.validName(name)) throw new Error('invalid-name');
+    var uid = user.uid;
+    var nameLower = name.toLowerCase();
+    var db = AF.db;
+    var usernameRef = db.collection('usernames').doc(nameLower);
+    var playerRef = db.collection('players').doc(uid);
+    var profileRef = db.collection('profiles').doc(uid);
+    var statsRef = db.collection('stats').doc('global');
+
+    await db.runTransaction(async function (tx) {
+      var uSnap = await tx.get(usernameRef);
+      var pSnap = await tx.get(playerRef);
+      var profSnap = await tx.get(profileRef);
+      var statsSnap = await tx.get(statsRef);
+      if (uSnap.exists && uSnap.data().uid !== uid) throw new Error('name-taken');
+      var now = ts();
+      if (!uSnap.exists) tx.set(usernameRef, { uid: uid, name: name, createdAt: now });
+      if (!pSnap.exists) {
+        tx.set(playerRef, { uid: uid, name: name, nameLower: nameLower, progress: progress || {}, createdAt: now, updatedAt: now });
+      } else {
+        tx.update(playerRef, { name: name, nameLower: nameLower, updatedAt: now });
+      }
+      if (!profSnap.exists) {
+        tx.set(profileRef, {
+          uid: uid, name: name, nameLower: nameLower,
+          bestDistance: 0, bestScore: Math.max(0, Math.floor((progress && progress.hi) || 0)),
+          races: 0, wins: 0,
+          bestImpl: (progress && progress.equippedId) || null,
+          lastImpl: (progress && progress.equippedId) || null,
+          custom: (progress && progress.customEquipped) || {},
+          color: '#f0821e',
+          createdAt: now, updatedAt: now
+        });
+        tx.set(statsRef, { totalPlayers: inc(1), updatedAt: now }, { merge: true });
+      }
+    });
+    return { uid: uid, name: name };
+  };
+
+  AF.saveProgress = async function (progress) {
+    var uid = AF.uid();
+    if (!uid) return;
+    await AF.db.collection('players').doc(uid).set({
+      uid: uid,
+      progress: progress,
+      updatedAt: ts()
+    }, { merge: true });
+  };
+
+  // Registra uma partida solo no ranking global.
+  AF.recordRun = async function (run) {
+    var uid = AF.uid();
+    if (!uid) return;
+    var name = run.name || 'Operador';
+    var nameLower = name.toLowerCase();
+    var db = AF.db;
+    var profileRef = db.collection('profiles').doc(uid);
+    var statsRef = db.collection('stats').doc('global');
+    await db.runTransaction(async function (tx) {
+      var snap = await tx.get(profileRef);
+      var statsSnap = await tx.get(statsRef);
+      var now = ts();
+      var old = snap.exists ? snap.data() : {};
+      var distance = Math.max(0, Math.floor(run.distance || 0));
+      var score = Math.max(0, Math.floor(run.score || 0));
+      var isNewDist = distance >= Math.floor(old.bestDistance || 0);
+      var data = {
+        uid: uid, name: name, nameLower: nameLower,
+        bestDistance: Math.max(Math.floor(old.bestDistance || 0), distance),
+        bestScore: Math.max(Math.floor(old.bestScore || 0), score),
+        races: Math.floor(old.races || 0) + 1,
+        wins: Math.floor(old.wins || 0),
+        bestImpl: isNewDist ? (run.impl || null) : (old.bestImpl || run.impl || null),
+        lastImpl: run.impl || null,
+        custom: run.custom || old.custom || {},
+        color: old.color || '#f0821e',
+        updatedAt: now
+      };
+      if (!snap.exists) {
+        data.createdAt = now;
+        tx.set(profileRef, data);
+        tx.set(statsRef, { totalPlayers: inc(1), totalRaces: inc(1), updatedAt: now }, { merge: true });
+      } else {
+        tx.set(profileRef, data, { merge: true });
+        tx.set(statsRef, { totalRaces: inc(1), updatedAt: now }, { merge: true });
+      }
+    });
+  };
+
+  AF.fetchLeaderboard = async function (sort) {
+    var sortBy = sort || 'distance';
+    var field = sortBy === 'score' ? 'bestScore' : sortBy === 'runs' ? 'races' : 'bestDistance';
+    var col = AF.db.collection('profiles');
+    var snap = await col.orderBy(field, 'desc').limit(100).get();
+    var entries = snap.docs.map(function (d, i) {
+      var v = d.data();
+      var rank = i + 1;
+      return {
+        key: d.id,
+        name: v.name || 'Operador',
+        bestDistance: Math.floor(v.bestDistance || 0),
+        bestScore: Math.floor(v.bestScore || 0),
+        races: Math.floor(v.races || 0),
+        wins: Math.floor(v.wins || 0),
+        bestImpl: v.bestImpl || null,
+        lastImpl: v.lastImpl || null,
+        custom: v.custom || null,
+        color: v.color || '#f0821e',
+        updatedAt: toMillis(v.updatedAt),
+        rankDist: sortBy === 'distance' ? rank : null,
+        rankScore: sortBy === 'score' ? rank : null,
+        rankRuns: sortBy === 'runs' ? rank : null
+      };
+    });
+
+    var topLeader = null;
+    if (sortBy === 'distance') topLeader = entries[0] || null;
+    else {
+      var leadSnap = await col.orderBy('bestDistance', 'desc').limit(1).get();
+      if (!leadSnap.empty) {
+        var lv = leadSnap.docs[0].data();
+        topLeader = { name: lv.name || 'Operador', bestDistance: Math.floor(lv.bestDistance || 0) };
+      }
+    }
+
+    var totalPlayers = entries.length, totalRaces = 0;
+    try {
+      var st = await AF.db.collection('stats').doc('global').get();
+      if (st.exists) {
+        totalPlayers = Math.floor(st.data().totalPlayers || totalPlayers);
+        totalRaces = Math.floor(st.data().totalRaces || 0);
+      }
+    } catch (e) { /* stats opcional */ }
+
+    var me = null;
+    var uid = AF.uid();
+    if (uid) {
+      var found = entries.find(function (e) { return e.key === uid; });
+      if (found) me = found;
+      else {
+        var my = await AF.loadProfile(uid);
+        if (my) {
+          me = {
+            key: uid, name: my.name || 'Operador',
+            bestDistance: Math.floor(my.bestDistance || 0),
+            bestScore: Math.floor(my.bestScore || 0),
+            races: Math.floor(my.races || 0),
+            wins: Math.floor(my.wins || 0),
+            bestImpl: my.bestImpl || null, lastImpl: my.lastImpl || null,
+            custom: my.custom || null, color: my.color || '#f0821e',
+            updatedAt: toMillis(my.updatedAt),
+            rankDist: null, rankScore: null, rankRuns: null,
+            outsideTop: true
+          };
+        }
+      }
+    }
+    return { sort: sortBy, entries: entries, totalRaces: totalRaces, totalPlayers: totalPlayers, topLeader: topLeader, me: me };
+  };
+
+  // Compra de item limitado com recibo permanente no Firestore.
+  AF.buyLimited = async function (itemId, price) {
+    var uid = AF.uid();
+    if (!uid) return { ok: false, error: 'Entre com Google para comprar itens limitados e guardá-los para sempre.' };
+    var pid = uid + '_' + itemId;
+    var db = AF.db;
+    var purchaseRef = db.collection('purchases').doc(pid);
+    var playerRef = db.collection('players').doc(uid);
+    try {
+      await db.runTransaction(async function (tx) {
+        var pur = await tx.get(purchaseRef);
+        var player = await tx.get(playerRef);
+        if (pur.exists) return; // já comprado
+        if (!player.exists) throw new Error('no-player');
+        var p = player.data().progress || {};
+        var coins = Math.floor(p.coins || 0);
+        if (coins < price) throw new Error('coins');
+        var now = ts();
+        tx.set(purchaseRef, { uid: uid, itemId: itemId, price: price, createdAt: now });
+        var customOwned = p.customOwned || {};
+        customOwned.skin = customOwned.skin || {};
+        customOwned.skin[itemId] = true;
+        var receipts = p.customReceipts || {};
+        receipts[itemId] = pid;
+        tx.update(playerRef, {
+          'progress.customOwned': customOwned,
+          'progress.customReceipts': receipts,
+          'progress.coins': coins - price,
+          updatedAt: now
+        });
+      });
+      return { ok: true, receipt: pid, serverNow: AF.now() };
+    } catch (e) {
+      var msg = e && e.message || '';
+      if (msg === 'coins') return { ok: false, error: 'Moedas insuficientes.' };
+      if (msg === 'no-player') return { ok: false, error: 'Conta não encontrada. Entre novamente.' };
+      if (e && e.code === 'permission-denied') return { ok: false, error: 'Prazo encerrado! Esta skin limitada não está mais à venda.' };
+      return { ok: false, error: 'Não foi possível validar a compra no Firebase. Tente novamente.' };
+    }
+  };
+
+  // Sincroniza relógio oficial + recibos de skins limitadas.
+  AF.syncShop = async function () {
+    var uid = AF.uid();
+    if (!uid) return { ok: false };
+    try {
+      var clockRef = AF.db.collection('clocks').doc(uid);
+      await clockRef.set({ t: ts() });
+      var clockSnap = await clockRef.get();
+      var t = clockSnap.exists ? clockSnap.data().t : null;
+      var ms = toMillis(t);
+      if (ms) AF.serverClockOffset = ms - Date.now();
+      var purSnap = await AF.db.collection('purchases').where('uid', '==', uid).get();
+      var items = {};
+      purSnap.forEach(function (d) {
+        var v = d.data();
+        items[v.itemId] = { owned: true, receipt: d.id };
+      });
+      return { ok: true, serverNow: AF.now(), items: items };
+    } catch (e) {
+      return { ok: false };
+    }
+  };
+})();
+
+</script>
+
 <script>
 /* ---------- sprites (base64 png gerado por gen_sprites.py) ---------- */
 const SPRITE_SHEET = 'data:image/png;base64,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';
@@ -1025,6 +1384,7 @@ function scheduleProgressPush(delay) {
 
 async function pushProgressNow() {
   if (!accState.token || !accState.user) return;
+  if (!window.AraFirebase || !AraFirebase.enabled) return;
   if (accState.pushInFlight) { accState.pushAgain = true; return; }
   if (accState.pushTimer) { clearTimeout(accState.pushTimer); accState.pushTimer = null; }
   var payload = snapshotProgress();
@@ -1032,19 +1392,14 @@ async function pushProgressNow() {
   if (json === accState.lastPushedJson) return;
   accState.pushInFlight = true;
   try {
-    var resp = await fetch('/api/progress', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ token: accState.token, progress: payload }),
-      keepalive: true
-    });
-    if (resp.status === 401) { accSessionExpired(); return; }
-    if (resp.ok) {
-      accState.lastPushedJson = json;
-      accState.lastServerSaveAt = Date.now();
-      writeAccountCache(accState.user, payload);
-    }
-  } catch (e) { /* offline: tenta de novo no próximo salvamento */ }
+    await AraFirebase.saveProgress(payload);
+    accState.lastPushedJson = json;
+    accState.lastServerSaveAt = Date.now();
+    writeAccountCache(accState.user, payload);
+  } catch (e) {
+    if (e && e.code === 'permission-denied') { accSessionExpired(); return; }
+    /* offline: o Firestore guarda na fila e reenvia quando a conexão voltar */
+  }
   finally {
     accState.pushInFlight = false;
     if (accState.pushAgain) { accState.pushAgain = false; scheduleProgressPush(900); }
@@ -1068,6 +1423,7 @@ function accApplySession(token, username, progress, opts) {
   try {
     if (accState.token) localStorage.setItem(ACC_TOKEN_KEY, accState.token);
     else localStorage.removeItem(ACC_TOKEN_KEY);
+    if (accState.user) localStorage.setItem('bobcat_last_user', accState.user);
   } catch (e) { }
 
   if (accState.user) {
@@ -1133,23 +1489,33 @@ function getShopNow() {
   return Date.now() + serverClockOffset;
 }
 async function syncShopWithServer() {
+  if (!window.AraFirebase || !AraFirebase.enabled || !accState.user) return;
   try {
-    const resp = await fetch('/api/shop/sync', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ token: accState.token || undefined, playerId: playerUid, receipts: customReceipts })
-    });
-    if (!resp.ok) return;
-    const data = await resp.json();
+    const data = await AraFirebase.syncShop();
     if (data && data.ok) {
       serverClockOffset = data.serverNow - Date.now();
       let changed = false;
+      // Garante que toda skin limitada possuída no Firestore exista localmente.
       for (const [id, info] of Object.entries(data.items || {})) {
         if (info.owned && info.receipt) {
           if (customReceipts[id] !== info.receipt) { customReceipts[id] = info.receipt; changed = true; }
-        } else if (!info.owned && customReceipts[id]) {
-          // Recibo inválido/forjado detectado pelo servidor: remove para não exibir skin sem posse
-          delete customReceipts[id]; changed = true;
+          const it = customItemById('skin', id);
+          if (it && !isCustomOwned('skin', id)) {
+            customOwned.skin = customOwned.skin || {};
+            customOwned.skin[id] = true;
+            changed = true;
+          }
+        }
+      }
+      // Recibo/posse local sem compra correspondente no Firestore: remove para não exibir skin sem posse.
+      for (const id of Object.keys(customReceipts)) {
+        if (!data.items || !data.items[id]) { delete customReceipts[id]; changed = true; }
+      }
+      for (const it of (CUSTOM_CATALOG.skin || [])) {
+        if (isItemLimited(it) && (!data.items || !data.items[it.id]) && isCustomOwned('skin', it.id)) {
+          delete customOwned.skin[it.id];
+          if (customEquipped.skin === it.id) customEquipped.skin = CUSTOM_DEFAULTS.skin;
+          changed = true;
         }
       }
       if (changed) saveProgress();
@@ -1563,6 +1929,16 @@ function gameOver() {
   if (isRecord) { hi = Math.floor(score); try { localStorage.setItem('bobcat_hi', String(hi)); } catch (e) { } }
   const earned = Math.floor(score / 20);
   coins += earned; saveProgress();
+  // Ranking global na nuvem: registra a partida solo no Firestore.
+  if (accFirebaseEnabled() && accState.user && !(window.mp && window.mp.enabled && window.mp.status === 'playing')) {
+    AraFirebase.recordRun({
+      distance: Math.floor(dist),
+      score: Math.floor(score),
+      impl: equippedId || null,
+      custom: getActiveCustom(),
+      name: accState.user
+    }).catch(function () { /* offline: tenta de novo no próximo salvamento */ });
+  }
   if (window.mp && window.mp.enabled && window.mp.status === 'playing') {
     window.mp.send({
       type: 'died',
@@ -3436,28 +3812,16 @@ function showShop(forceTab, forceSubTab) {
       const newReceipts = {};
       for (const x of limitedItems) {
         try {
-          const resp = await fetch('/api/shop/buy-limited', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({
-              token: accState.token || undefined,
-              playerId: playerUid,
-              playerName: accState.user || ((window.mp && window.mp.getPlayerName) ? window.mp.getPlayerName() : 'Operador'),
-              itemId: x.item.id,
-              clientCoins: Math.floor(coins),
-              receipts: customReceipts
-            })
-          });
-          const data = await resp.json().catch(() => null);
+          const data = await accBuyLimited(x.item.id, x.item.price);
           if (!data || !data.ok) {
             blip(300, 180, 0.12, 'square', 0.05);
-            toast((data && data.error) || 'Não foi possível validar a compra no servidor.', 3000);
+            toast((data && data.error) || 'Não foi possível validar a compra no Firebase.', 3000);
             return;
           }
           newReceipts[x.item.id] = data.receipt;
         } catch (e) {
           blip(300, 180, 0.12, 'square', 0.05);
-          toast('Sem conexão com o servidor. Verifique sua internet e tente de novo.', 3000);
+          toast('Sem conexão com o Firebase. Verifique sua internet e tente de novo.', 3000);
           return;
         }
       }
@@ -3558,24 +3922,12 @@ function showShop(forceTab, forceSubTab) {
           return;
         }
         if (isItemLimited(item)) {
-          // Compra de item limitado: validação OBRIGATÓRIA no servidor
-          // (prazo oficial 31/12/2026 23h59 + recibo criptográfico permanente)
+          // Compra de item limitado: validação OBRIGATÓRIA no Firebase
+          // (prazo oficial 31/12/2026 23h59 + recibo permanente no Firestore)
           try {
-            const resp = await fetch('/api/shop/buy-limited', {
-              method: 'POST',
-              headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify({
-                token: accState.token || undefined,
-                playerId: playerUid,
-                playerName: accState.user || ((window.mp && window.mp.getPlayerName) ? window.mp.getPlayerName() : 'Operador'),
-                itemId: id,
-                clientCoins: Math.floor(coins),
-                receipts: customReceipts
-              })
-            });
-            const data = await resp.json().catch(() => null);
+            const data = await accBuyLimited(id, item.price);
             if (data && data.ok) {
-              serverClockOffset = data.serverNow - Date.now();
+              if (data.serverNow) serverClockOffset = data.serverNow - Date.now();
               coins -= item.price;
               customOwned[cat][id] = true;
               customEquipped[cat] = id;
@@ -3586,12 +3938,12 @@ function showShop(forceTab, forceSubTab) {
               toast('Trenó da Obra adquirido! Permanente no seu inventário para sempre!', 3400);
             } else {
               blip(300, 180, 0.12, 'square', 0.05);
-              toast((data && data.error) || 'Não foi possível validar a compra no servidor.', 3000);
+              toast((data && data.error) || 'Não foi possível validar a compra no Firebase.', 3000);
               showShop();
             }
           } catch (e) {
             blip(300, 180, 0.12, 'square', 0.05);
-            toast('Sem conexão com o servidor. Verifique sua internet e tente de novo.', 3000);
+            toast('Sem conexão com o Firebase. Verifique sua internet e tente de novo.', 3000);
           }
           return;
         }
@@ -3697,68 +4049,93 @@ function showStart() {
 }
 
 
-// ---------------- API de Conta: login, cadastro, logout, sessão ----------------
-async function accApi(path, body) {
-  var resp = await fetch(path, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(body || {})
-  });
-  var data = null;
-  try { data = await resp.json(); } catch (e) { data = null; }
-  return { ok: resp.ok, status: resp.status, data: data || {} };
+// ---------------- API de Conta: Google (Firebase Auth) + Firestore ----------------
+function accFirebaseEnabled() { return !!(window.AraFirebase && AraFirebase.enabled); }
+
+async function accBuyLimited(itemId, price) {
+  if (!accFirebaseEnabled()) return { ok: false, error: 'Firebase não configurado. Veja o guia para ativar a nuvem.' };
+  if (!accState.user) return { ok: false, error: 'Entre com Google para comprar itens limitados e guardá-los para sempre.' };
+  const it = customItemById('skin', itemId);
+  if (!isItemSaleActive(it)) return { ok: false, error: 'Prazo encerrado! Esta skin limitada não está mais à venda.' };
+  try { await pushProgressNow(); } catch (e) { }
+  return await AraFirebase.buyLimited(itemId, price);
 }
 
-async function accLogin(username, password) {
-  var r = await accApi('/api/auth/login', { username: username, password: password });
-  if (!r.ok) {
-    return { ok: false, error: (r.data && r.data.error) || 'Não foi possível entrar.' };
+async function accLoadFirebaseUser(user, returnTo) {
+  try {
+    const player = await AraFirebase.loadPlayer(user.uid);
+    if (player && player.progress) {
+      const guest = readGuestSnapshot() || snapshotProgress();
+      const cloud = player.progress;
+      const migrate = !hasAnyProgress(cloud) && hasAnyProgress(guest);
+      accApplySession(user.uid, player.name || 'Operador', migrate ? guest : cloud);
+      if (migrate) { accState.lastPushedJson = ''; scheduleProgressPush(400); }
+      accState.pendingGoogle = null;
+      syncShopWithServer();
+      return { ok: true, username: accState.user, migrated: migrate };
+    }
+    // Primeiro acesso: falta escolher o nome único do operador.
+    accState.pendingGoogle = { uid: user.uid, displayName: user.displayName || '' };
+    accState.ready = true;
+    showAccountScreen('register', returnTo || accState.returnTo || 'start');
+    return { ok: true, needsName: true };
+  } catch (e) {
+    // Offline: usa o último cache local desta conta, se existir.
+    try {
+      var lastUser = localStorage.getItem('bobcat_last_user');
+      var cached = lastUser ? readAccountCache(lastUser) : null;
+      if (cached) accApplySession(user.uid, lastUser, cached);
+    } catch (e2) { }
+    accState.ready = true;
+    toast('Não foi possível carregar seu progresso da nuvem agora. Usando cache local.', 3200);
+    return { ok: false, error: 'Sem conexão com o Firebase. Tente novamente.' };
   }
-  var serverProgress = (r.data && r.data.progress && typeof r.data.progress === 'object') ? r.data.progress : null;
-  var guest = readGuestSnapshot() || snapshotProgress();
+}
 
-  // Primeira vez da conta no servidor: leva o progresso que já existia neste navegador
-  var migrate = (!serverProgress || !hasAnyProgress(serverProgress)) && hasAnyProgress(guest);
-  var finalProgress = migrate ? guest : serverProgress;
+async function accLoginWithGoogle(returnTo) {
+  accState.returnTo = returnTo || 'start';
+  if (!accFirebaseEnabled()) {
+    return { ok: false, error: 'Firebase não configurado. Cole o firebaseConfig no index.html (veja o guia).' };
+  }
+  const res = await AraFirebase.signInWithGoogle();
+  if (!res.ok) return res;
+  if (res.redirect) return { ok: true, redirect: true };
+  return await accLoadFirebaseUser(res.user, accState.returnTo);
+}
 
-  accApplySession(r.data.token, r.data.username, finalProgress);
-  if (migrate) {
+async function accRegister(name) {
+  if (!accFirebaseEnabled()) return { ok: false, error: 'Firebase não configurado.' };
+  const user = AraFirebase.currentUser() || accState.pendingGoogle;
+  if (!user) return { ok: false, error: 'Entre com Google primeiro.' };
+  if (!AraFirebase.validName(name)) return { ok: false, error: 'Nome inválido: use de 3 a 16 letras, números ou _.' };
+  const guest = readGuestSnapshot() || snapshotProgress();
+  try {
+    await AraFirebase.ensureProfile(name, guest);
+    const player = await AraFirebase.loadPlayer(user.uid);
+    accApplySession(user.uid, name, (player && player.progress) ? player.progress : guest);
+    accState.pendingGoogle = null;
     accState.lastPushedJson = '';
     scheduleProgressPush(400);
+    syncShopWithServer();
+    return { ok: true, username: name, migrated: hasAnyProgress(guest) };
+  } catch (e) {
+    const msg = e && e.message || '';
+    if (msg === 'name-taken') return { ok: false, error: 'Este nome já está em uso por outro operador. Escolha outro.' };
+    if (msg === 'invalid-name') return { ok: false, error: 'Nome inválido: use de 3 a 16 letras, números ou _.' };
+    if (e && e.code === 'permission-denied') return { ok: false, error: 'As regras do Firestore bloquearam a criação. Publique o firestore.rules (veja o guia).' };
+    return { ok: false, error: 'Não foi possível criar a conta no Firebase. Tente novamente.' };
   }
-  return { ok: true, username: r.data.username, migrated: migrate };
-}
-
-async function accRegister(username, password) {
-  var r = await accApi('/api/auth/register', {
-    username: username,
-    password: password,
-    progress: snapshotProgress()   // migra o progresso local do convidado para a conta nova
-  });
-  if (!r.ok) {
-    return { ok: false, error: (r.data && r.data.error) || 'Não foi possível criar a conta.' };
-  }
-  accApplySession(r.data.token, r.data.username, r.data.progress);
-  return { ok: true, username: r.data.username };
 }
 
 async function accLogout() {
-  var token = accState.token;
   try { await pushProgressNow(); } catch (e) { }
-  if (token) {
-    try {
-      await fetch('/api/auth/logout', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ token: token })
-      });
-    } catch (e) { }
-  }
   if (window.mp && window.mp.leaveRoomForAccountChange) window.mp.leaveRoomForAccountChange();
+  if (accFirebaseEnabled()) { try { await AraFirebase.signOut(); } catch (e) { } }
 
   var guest = readGuestSnapshot();
   accState.token = '';
   accState.user = null;
+  accState.pendingGoogle = null;
   accState.lastPushedJson = '';
   accState.pushAgain = false;
   if (accState.pushTimer) { clearTimeout(accState.pushTimer); accState.pushTimer = null; }
@@ -3774,21 +4151,19 @@ async function accLogout() {
   showStart();
 }
 
-// Restaura a sessão salva ao abrir o jogo (progresso vem do servidor)
+// Restaura a sessão do Firebase ao abrir o jogo (progresso vem do Firestore)
 async function accBootSession() {
-  if (!accState.token) { accState.ready = true; return; }
+  if (!accFirebaseEnabled()) { accState.ready = true; accRefreshStartIfVisible(); return; }
   try {
-    var r = await accApi('/api/auth/me', { token: accState.token });
-    if (r.ok && r.data && r.data.ok && r.data.username) {
-      accApplySession(accState.token, r.data.username, r.data.progress);
-    } else {
+    await AraFirebase.finishRedirect();
+    const user = await AraFirebase.authReady();
+    if (user) await accLoadFirebaseUser(user, 'start');
+    else {
+      accState.ready = true;
       accState.token = '';
       try { localStorage.removeItem(ACC_TOKEN_KEY); } catch (e) { }
-      accState.ready = true;
-      if (window.mp && window.mp.onAccountChange) window.mp.onAccountChange(null);
     }
   } catch (e) {
-    // Offline: segue com o cache local do último progresso conhecido
     accState.ready = true;
   }
   accRefreshStartIfVisible();
@@ -3800,134 +4175,157 @@ function accLobbyReturn() {
   else showStart();
 }
 
+function accSuggestName(display) {
+  var s = String(display || '').normalize('NFD').replace(/[\u0300-\u036f]/g, '')
+    .replace(/[^A-Za-z0-9_]/g, '').slice(0, 16);
+  return s.length >= 3 ? s : '';
+}
+
 function showAccountScreen(mode, returnTo) {
-  var target = returnTo || 'start';
-  var isRegister = mode === 'register';
+  var target = returnTo || accState.returnTo || 'start';
   accState.busy = false;
   uiLock = true;
-  showOverlay(
-    '<div class="panel acc-panel">' +
-      '<div class="tag">CONTA DO OPERADOR &middot; NOME &Uacute;NICO</div>' +
-      '<h2 id="accTitle">' + (isRegister ? 'CRIAR CONTA' : 'ENTRAR') + '</h2>' +
-      '<p class="sub small">Seu progresso (moedas, implementos, visuais e recorde) fica salvo no servidor e acompanha voc&ecirc; em qualquer aparelho.</p>' +
-      '<div class="acc-tabs">' +
-        '<button type="button" class="acc-tab' + (isRegister ? '' : ' active') + '" id="accTabLogin">ENTRAR</button>' +
-        '<button type="button" class="acc-tab' + (isRegister ? ' active' : '') + '" id="accTabRegister">CRIAR CONTA</button>' +
-      '</div>' +
-      '<div class="mp-field">' +
-        '<label>Nome de usu&aacute;rio</label>' +
-        '<input id="accUser" class="mp-input" maxlength="16" autocomplete="username" spellcheck="false" placeholder="ex: JoaoSilva">' +
-        '<span class="acc-help">3 a 16 caracteres &middot; letras, n&uacute;meros e _ &middot; sem espa&ccedil;os nem acentos</span>' +
-      '</div>' +
-      '<div class="mp-field">' +
-        '<label>Senha</label>' +
-        '<input id="accPass" type="password" class="mp-input" maxlength="64" autocomplete="' + (isRegister ? 'new-password' : 'current-password') + '" placeholder="m&iacute;nimo 6 caracteres">' +
-      '</div>' +
-      '<div class="mp-field" id="accPass2Wrap"' + (isRegister ? '' : ' style="display:none;"') + '>' +
-        '<label>Repita a senha</label>' +
-        '<input id="accPass2" type="password" class="mp-input" maxlength="64" autocomplete="new-password">' +
-      '</div>' +
-      '<div class="mp-error" id="accErr"></div>' +
-      '<div class="row-btns center" style="margin-bottom:8px;">' +
-        '<button id="accSubmit" class="btn">' + (isRegister ? 'CRIAR CONTA' : 'ENTRAR') + '</button>' +
-      '</div>' +
-      '<div class="row-btns center">' +
-        '<button id="accBack" class="btn acc-ghost">VOLTAR</button>' +
-      '</div>' +
-      '<p class="hint">Nome &uacute;nico: ningu&eacute;m mais pode usar o mesmo nome. Guarde bem sua senha &mdash; n&atilde;o h&aacute; recupera&ccedil;&atilde;o por e-mail.</p>' +
-    '</div>'
-  );
 
-  var elUser = document.getElementById('accUser');
-  var elPass = document.getElementById('accPass');
-  var elPass2 = document.getElementById('accPass2');
-  var elErr = document.getElementById('accErr');
-  var btnSubmit = document.getElementById('accSubmit');
-  var btnBack = document.getElementById('accBack');
-  var reg = isRegister;
-
-  function setMode(nextRegister) {
-    if (reg === nextRegister) return;
-    reg = nextRegister;
-    document.getElementById('accTitle').textContent = reg ? 'CRIAR CONTA' : 'ENTRAR';
-    document.getElementById('accTabLogin').className = 'acc-tab' + (reg ? '' : ' active');
-    document.getElementById('accTabRegister').className = 'acc-tab' + (reg ? ' active' : '');
-    document.getElementById('accPass2Wrap').style.display = reg ? '' : 'none';
-    btnSubmit.textContent = reg ? 'CRIAR CONTA' : 'ENTRAR';
-    elPass.setAttribute('autocomplete', reg ? 'new-password' : 'current-password');
-    elErr.textContent = '';
-    blip(520, 700, 0.05, 'triangle', 0.03);
-  }
-
-  document.getElementById('accTabLogin').onclick = function () { setMode(false); };
-  document.getElementById('accTabRegister').onclick = function () { setMode(true); };
-
-  btnBack.onclick = function () {
+  function goBack() {
     blip(300, 200, 0.06, 'triangle', 0.035);
     if (target === 'mp') accLobbyReturn(); else showStart();
-  };
-
-  elUser.addEventListener('keydown', function (e) {
-    if (e.key === 'Enter') { e.preventDefault(); if (reg) elPass.focus(); else elPass.focus(); }
-  });
-  elPass.addEventListener('keydown', function (e) {
-    if (e.key === 'Enter') { e.preventDefault(); if (reg && elPass2) elPass2.focus(); else submit(); }
-  });
-  if (elPass2) {
-    elPass2.addEventListener('keydown', function (e) {
-      if (e.key === 'Enter') { e.preventDefault(); submit(); }
-    });
   }
 
-  async function submit() {
+  // Firebase ainda não configurado: explica o que falta, sem quebrar o modo local.
+  if (!accFirebaseEnabled()) {
+    showOverlay(
+      '<div class="panel acc-panel">' +
+        '<div class="tag">SALVAMENTO NA NUVEM</div>' +
+        '<h2>FIREBASE NÃO CONFIGURADO</h2>' +
+        '<p class="sub small">O jogo está rodando em <b>modo local</b> (progresso só neste navegador). Para salvar contas, progresso e ranking de verdade, configure o Firebase:</p>' +
+        '<div class="acc-setup-steps">' +
+          '<span>1. Crie um projeto no console do Firebase.</span>' +
+          '<span>2. Ative <b>Authentication → Google</b> e crie o <b>Firestore</b>.</span>' +
+          '<span>3. Cole o <b>firebaseConfig</b> no bloco indicado do <b>index.html</b>.</span>' +
+          '<span>4. Publique as regras do arquivo <b>firestore.rules</b>.</span>' +
+        '</div>' +
+        '<p class="hint">O passo a passo completo está no arquivo GUIA_FIREBASE.md.</p>' +
+        '<div class="row-btns center"><button id="accBack" class="btn acc-ghost">VOLTAR</button></div>' +
+      '</div>'
+    );
+    document.getElementById('accBack').onclick = goBack;
+    return;
+  }
+
+  // Já logado: mostra a conta ativa.
+  if (accState.user) {
+    showOverlay(
+      '<div class="panel acc-panel">' +
+        '<div class="tag">CONTA DO OPERADOR</div>' +
+        '<h2>' + accEsc(accState.user) + '</h2>' +
+        '<p class="sub small">Seu progresso está salvo na nuvem e acompanha você em qualquer aparelho.</p>' +
+        '<div class="row-btns center" style="margin-bottom:8px;"><button id="accLogoutBtn" class="btn">SAIR DA CONTA</button></div>' +
+        '<div class="row-btns center"><button id="accBack" class="btn acc-ghost">VOLTAR</button></div>' +
+      '</div>'
+    );
+    document.getElementById('accBack').onclick = goBack;
+    document.getElementById('accLogoutBtn').onclick = function () { accLogout(); };
+    return;
+  }
+
+  var needsName = !!accState.pendingGoogle || mode === 'register';
+
+  // Primeiro acesso após o Google: escolher nome único.
+  if (needsName) {
+    var suggest = accSuggestName(accState.pendingGoogle && accState.pendingGoogle.displayName);
+    showOverlay(
+      '<div class="panel acc-panel">' +
+        '<div class="tag">CONTA DO OPERADOR &middot; NOME &Uacute;NICO</div>' +
+        '<h2>ESCOLHA SEU NOME</h2>' +
+        '<p class="sub small">Este é o nome que aparece no ranking global. Ele é único: ninguém mais pode usar o mesmo.</p>' +
+        '<div class="mp-field">' +
+          '<label>Nome de operador</label>' +
+          '<input id="accUser" class="mp-input" maxlength="16" autocomplete="username" spellcheck="false" placeholder="ex: JoaoSilva" value="' + accEsc(suggest) + '">' +
+          '<span class="acc-help">3 a 16 caracteres &middot; letras, n&uacute;meros e _ &middot; sem espa&ccedil;os nem acentos</span>' +
+        '</div>' +
+        '<div class="mp-error" id="accErr"></div>' +
+        '<div class="row-btns center" style="margin-bottom:8px;"><button id="accSubmit" class="btn">CRIAR CONTA</button></div>' +
+        '<div class="row-btns center">' +
+          '<button id="accBack" class="btn acc-ghost">VOLTAR</button>' +
+          '<button id="accSwitch" class="btn acc-ghost">TROCAR DE CONTA GOOGLE</button>' +
+        '</div>' +
+        '<p class="hint">O progresso deste navegador será transferido para a sua conta.</p>' +
+      '</div>'
+    );
+    var elUser = document.getElementById('accUser');
+    var elErr = document.getElementById('accErr');
+    var btnSubmit = document.getElementById('accSubmit');
+    document.getElementById('accBack').onclick = goBack;
+    document.getElementById('accSwitch').onclick = async function () {
+      try { await AraFirebase.signOut(); } catch (e) { }
+      accState.pendingGoogle = null;
+      showAccountScreen('login', target);
+    };
+    async function submitName() {
+      if (accState.busy) return;
+      var name = (elUser.value || '').trim();
+      elErr.textContent = '';
+      if (!AraFirebase.validName(name)) {
+        elErr.textContent = 'Nome inválido: use de 3 a 16 letras, números ou _ (sem espaços nem acentos).';
+        elUser.focus(); return;
+      }
+      accState.busy = true; btnSubmit.disabled = true; btnSubmit.textContent = 'CRIANDO...';
+      try {
+        var res = await accRegister(name);
+        if (!res.ok) { elErr.textContent = res.error || 'Falha ao criar conta.'; blip(300, 180, 0.12, 'square', 0.05); return; }
+        blip(620, 880, 0.09, 'triangle', 0.045);
+        if (res.migrated) toast('Progresso deste navegador transferido para a conta.', 2600);
+        if (target === 'mp') accLobbyReturn(); else showStart();
+      } catch (e) {
+        elErr.textContent = 'Sem conexão com o Firebase. Tente novamente.';
+      } finally {
+        accState.busy = false; btnSubmit.disabled = false; btnSubmit.textContent = 'CRIAR CONTA';
+      }
+    }
+    btnSubmit.onclick = submitName;
+    elUser.addEventListener('keydown', function (e) { if (e.key === 'Enter') { e.preventDefault(); submitName(); } });
+    setTimeout(function () { elUser.focus(); elUser.select(); }, 60);
+    return;
+  }
+
+  // Tela de login com Google.
+  showOverlay(
+    '<div class="panel acc-panel">' +
+      '<div class="tag">CONTA DO OPERADOR &middot; NUVEM</div>' +
+      '<h2>ENTRAR</h2>' +
+      '<p class="sub small">Seu progresso (moedas, implementos, visuais e recorde) fica salvo na nuvem e acompanha voc&ecirc; em qualquer aparelho.</p>' +
+      '<div class="mp-error" id="accErr"></div>' +
+      '<div class="row-btns center" style="margin-bottom:8px;">' +
+        '<button id="accGoogle" class="btn acc-google-btn">' +
+          '<svg viewBox="0 0 48 48" width="16" height="16" aria-hidden="true"><path fill="#FFC107" d="M43.6 20.1H42V20H24v8h11.3C33.7 32.7 29.2 36 24 36c-6.6 0-12-5.4-12-12s5.4-12 12-12c3.1 0 5.9 1.2 8 3l5.7-5.7C34.3 6.1 29.4 4 24 4 13 4 4 13 4 24s9 20 20 20 20-9 20-20c0-1.3-.1-2.6-.4-3.9z"/><path fill="#FF3D00" d="M6.3 14.7l6.6 4.8C14.7 15.1 19 12 24 12c3.1 0 5.9 1.2 8 3l5.7-5.7C34.3 6.1 29.4 4 24 4 16.3 4 9.7 8.3 6.3 14.7z"/><path fill="#4CAF50" d="M24 44c5.2 0 9.9-2 13.4-5.2l-6.2-5.2C29.2 35.1 26.7 36 24 36c-5.2 0-9.6-3.3-11.3-8l-6.5 5C9.5 39.6 16.2 44 24 44z"/><path fill="#1976D2" d="M43.6 20.1H42V20H24v8h11.3c-.8 2.2-2.2 4.2-4.1 5.6l6.2 5.2C36.9 39.2 44 34 44 24c0-1.3-.1-2.6-.4-3.9z"/></svg>' +
+          '<span>ENTRAR COM GOOGLE</span>' +
+        '</button>' +
+      '</div>' +
+      '<div class="row-btns center"><button id="accBack" class="btn acc-ghost">VOLTAR</button></div>' +
+      '<p class="hint">Usamos apenas seu nome e e-mail do Google para criar a conta. Sem senha para guardar.</p>' +
+    '</div>'
+  );
+  var elErr2 = document.getElementById('accErr');
+  var btnGoogle = document.getElementById('accGoogle');
+  document.getElementById('accBack').onclick = goBack;
+  btnGoogle.onclick = async function () {
     if (accState.busy) return;
-    var username = (elUser.value || '').trim();
-    var password = elPass.value || '';
-    elErr.textContent = '';
-
-    if (!/^[A-Za-z0-9_]{3,16}$/.test(username)) {
-      elErr.textContent = 'Nome inválido: use de 3 a 16 letras, números ou _ (sem espaços nem acentos).';
-      elUser.focus();
-      return;
-    }
-    if (password.length < 6) {
-      elErr.textContent = 'A senha precisa ter pelo menos 6 caracteres.';
-      elPass.focus();
-      return;
-    }
-    if (reg) {
-      var pass2 = elPass2 ? elPass2.value : '';
-      if (password !== pass2) {
-        elErr.textContent = 'As senhas não conferem.';
-        if (elPass2) elPass2.focus();
-        return;
-      }
-    }
-
-    accState.busy = true;
-    btnSubmit.disabled = true;
-    btnSubmit.textContent = reg ? 'CRIANDO...' : 'ENTRANDO...';
+    accState.busy = true; btnGoogle.disabled = true; elErr2.textContent = '';
+    var old = btnGoogle.innerHTML; btnGoogle.innerHTML = '<span>CONECTANDO…</span>';
     try {
-      var res = reg ? await accRegister(username, password) : await accLogin(username, password);
-      if (!res.ok) {
-        elErr.textContent = res.error || 'Falha ao conectar.';
-        blip(300, 180, 0.12, 'square', 0.05);
-        return;
-      }
+      var res = await accLoginWithGoogle(target);
+      if (!res.ok) { elErr2.textContent = res.error || 'Falha ao conectar.'; blip(300, 180, 0.12, 'square', 0.05); return; }
+      if (res.redirect) { elErr2.textContent = 'Redirecionando para o Google…'; return; }
+      if (res.needsName) { showAccountScreen('register', target); return; }
       blip(620, 880, 0.09, 'triangle', 0.045);
       if (res.migrated) toast('Progresso deste navegador transferido para a conta.', 2600);
       if (target === 'mp') accLobbyReturn(); else showStart();
     } catch (e) {
-      elErr.textContent = 'Sem conexão com o servidor. Tente novamente.';
+      elErr2.textContent = 'Sem conexão com o Firebase. Tente novamente.';
     } finally {
-      accState.busy = false;
-      btnSubmit.disabled = false;
-      btnSubmit.textContent = reg ? 'CRIAR CONTA' : 'ENTRAR';
+      accState.busy = false; btnGoogle.disabled = false; btnGoogle.innerHTML = old;
     }
-  }
-
-  btnSubmit.onclick = submit;
-  setTimeout(function () { if (elUser) elUser.focus(); }, 60);
+  };
 }
 
 // ---------------- Chip de conta exibido na tela inicial ----------------
@@ -3935,13 +4333,14 @@ function accChipInnerHTML() {
   if (accState.user) {
     return '<div class="acc-chip logged">' +
       '<span class="acc-chip-dot"></span>' +
-      '<span class="acc-chip-txt">OPERADOR <b>' + accEsc(accState.user) + '</b> &middot; progresso salvo no servidor</span>' +
+      '<span class="acc-chip-txt">OPERADOR <b>' + accEsc(accState.user) + '</b> &middot; progresso salvo na nuvem</span>' +
       '<button type="button" id="accChipLogout" class="acc-chip-btn">SAIR</button>' +
       '</div>';
   }
+  var label = accFirebaseEnabled() ? 'ENTRAR COM GOOGLE' : 'ATIVAR NUVEM';
   return '<div class="acc-chip">' +
     '<span class="acc-chip-txt">Voc&ecirc; est&aacute; jogando como <b>convidado</b> &middot; progresso s&oacute; neste navegador</span>' +
-    '<button type="button" id="accChipLogin" class="acc-chip-btn">ENTRAR / CRIAR CONTA</button>' +
+    '<button type="button" id="accChipLogin" class="acc-chip-btn">' + label + '</button>' +
     '</div>';
 }
 
@@ -3961,9 +4360,11 @@ function accRefreshStartIfVisible() {
 
 window.araferConta = {
   state: accState,
-  login: accLogin,
+  firebase: window.AraFirebase,
+  login: accLoginWithGoogle,
   register: accRegister,
   logout: accLogout,
+  buyLimited: accBuyLimited,
   open: showAccountScreen,
   snapshot: snapshotProgress,
   pushNow: pushProgressNow
@@ -3975,7 +4376,7 @@ function boot() {
   updateMuteBtn();
   renderHUD();
   syncShopWithServer();
-  setInterval(syncShopWithServer, 60000);
+  setInterval(syncShopWithServer, 300000);
   showStart();
   accBootSession();
   document.addEventListener('visibilitychange', function () {
@@ -4031,6 +4432,27 @@ else window.addEventListener('DOMContentLoaded', boot);
   .mp-acc-box span { flex: 1 1 200px; text-align: left; }
   .mp-acc-box .acc-chip-btn { flex: 0 0 auto; }
   .mp-input:disabled, .btn:disabled { opacity: .45; cursor: not-allowed; }
+  .acc-google-btn {
+    display: inline-flex; align-items: center; gap: 8px;
+    background: #fff !important; color: #1f2937 !important;
+    border: 1px solid #d1d5db !important; box-shadow: 0 3px 0 #9ca3af !important;
+    font-weight: 800;
+  }
+  .acc-google-btn:hover { filter: brightness(.97); }
+  .acc-google-btn svg { flex: 0 0 auto; }
+  .acc-setup-steps {
+    display: flex; flex-direction: column; gap: 6px; text-align: left;
+    background: #10141c; border: 1px solid #2b3444; border-radius: 7px;
+    padding: 10px 12px; margin: 10px 0; font-size: 11px; color: #cbd5e1; line-height: 1.5;
+  }
+  .acc-setup-steps b { color: var(--orange-lt); }
+  .mp-soon-box {
+    display: flex; flex-direction: column; gap: 4px; text-align: left;
+    background: linear-gradient(90deg, rgba(56,189,248,.12), rgba(240,130,30,.1));
+    border: 1px solid rgba(56,189,248,.35); border-radius: 7px;
+    padding: 9px 12px; margin: 0 0 12px; font-size: 10.5px; color: #bae6fd; line-height: 1.5;
+  }
+  .mp-soon-box b { color: #7dd3fc; font-size: 11px; letter-spacing: .08em; text-transform: uppercase; }
 </style>
 <style id="mp-style">
   .mp-entry-btn {
@@ -4467,31 +4889,25 @@ else window.addEventListener('DOMContentLoaded', boot);
             '<button type="button" id="mpLogout" class="acc-chip-btn">SAIR</button>' +
           '</div>'
         : '<div class="mp-acc-box guest">' +
-            '<span>O multiplayer exige conta: &eacute; assim que cada nome fica &uacute;nico. Crie a sua em 10 segundos.</span>' +
-            '<button type="button" id="mpLogin" class="acc-chip-btn">ENTRAR / CRIAR CONTA</button>' +
+            '<span>Entre com Google para salvar seu progresso na nuvem e disputar o ranking global.</span>' +
+            '<button type="button" id="mpLogin" class="acc-chip-btn">ENTRAR COM GOOGLE</button>' +
           '</div>';
 
-      const playHTML = logged
-        ? '<div class="row-btns center" style="margin-bottom:12px;">' +
-            '<button id="mpCreate" class="btn">CRIAR SALA (HOST)</button>' +
+      const playHTML =
+        '<div class="mp-soon-box">' +
+          '<b>Multiplayer online em breve</b>' +
+          '<span>As salas de corrida serão conectadas ao Firebase na próxima etapa. Enquanto isso, suas partidas solo já valem para o ranking global!</span>' +
+        '</div>' +
+        '<div class="row-btns center" style="margin-bottom:12px;">' +
+          '<button id="mpCreate" class="btn" disabled>CRIAR SALA (HOST)</button>' +
+        '</div>' +
+        '<div class="mp-field">' +
+          '<label>Ou entrar com c&oacute;digo da sala</label>' +
+          '<div class="mp-join-row">' +
+            '<input id="mpCode" class="mp-input" maxlength="6" placeholder="EX: A1B2C" disabled>' +
+            '<button id="mpJoin" class="btn" disabled>ENTRAR</button>' +
           '</div>' +
-          '<div class="mp-field">' +
-            '<label>Ou entrar com c&oacute;digo da sala</label>' +
-            '<div class="mp-join-row">' +
-              '<input id="mpCode" class="mp-input" maxlength="6" placeholder="EX: A1B2C">' +
-              '<button id="mpJoin" class="btn">ENTRAR</button>' +
-            '</div>' +
-          '</div>'
-        : '<div class="row-btns center" style="margin-bottom:12px;">' +
-            '<button id="mpCreate" class="btn" disabled>CRIAR SALA (HOST)</button>' +
-          '</div>' +
-          '<div class="mp-field">' +
-            '<label>Ou entrar com c&oacute;digo da sala</label>' +
-            '<div class="mp-join-row">' +
-              '<input id="mpCode" class="mp-input" maxlength="6" placeholder="EX: A1B2C" disabled>' +
-              '<button id="mpJoin" class="btn" disabled>ENTRAR</button>' +
-            '</div>' +
-          '</div>';
+        '</div>';
 
       showOverlay(
         '<div class="panel mp-panel">' +
@@ -4565,12 +4981,8 @@ else window.addEventListener('DOMContentLoaded', boot);
 
     async fetchLeaderboard(sort) {
       const sortBy = sort || this._lbSort || 'distance';
-      const player = this.getPlayerName();
-      const url = '/api/leaderboard?sort=' + encodeURIComponent(sortBy) +
-        '&player=' + encodeURIComponent(player) + '&limit=100&_=' + Date.now();
-      const res = await fetch(url, { cache: 'no-store' });
-      if (!res.ok) throw new Error('HTTP ' + res.status);
-      return await res.json();
+      if (!window.AraFirebase || !AraFirebase.enabled) throw new Error('firebase-disabled');
+      return await AraFirebase.fetchLeaderboard(sortBy);
     },
 
     openLeaderboard(returnTo) {
@@ -4583,21 +4995,21 @@ else window.addEventListener('DOMContentLoaded', boot);
           '<div class="mp-lb-title">' +
             '<img src="' + LB_ICON + '" alt="">' +
             '<div>' +
-              '<div class="tag">CLASSIFICA&Ccedil;&Atilde;O MUNDIAL &middot; MULTIPLAYER</div>' +
+              '<div class="tag">RANKING GLOBAL &middot; SALVO NA NUVEM</div>' +
               '<h2>LEADERBOARD GLOBAL</h2>' +
             '</div>' +
           '</div>' +
           '<button id="lbRefresh" class="mp-lb-refresh" type="button">&#8635; ATUALIZAR</button>' +
         '</div>' +
         '<div id="lbStats" class="mp-lb-stats">' +
-          '<div class="mp-lb-stat"><span>CORRIDAS</span><b>...</b></div>' +
+          '<div class="mp-lb-stat"><span>PARTIDAS</span><b>...</b></div>' +
           '<div class="mp-lb-stat"><span>OPERADORES</span><b>...</b></div>' +
           '<div class="mp-lb-stat leader"><span>L&Iacute;DER GLOBAL</span><b>...</b></div>' +
         '</div>' +
         '<div class="mp-lb-tabs">' +
           '<button class="mp-lb-tab' + (this._lbSort === 'distance' ? ' active' : '') + '" data-lbsort="distance" type="button">MAIOR DIST&Acirc;NCIA</button>' +
           '<button class="mp-lb-tab' + (this._lbSort === 'score' ? ' active' : '') + '" data-lbsort="score" type="button">PONTUA&Ccedil;&Atilde;O</button>' +
-          '<button class="mp-lb-tab' + (this._lbSort === 'wins' ? ' active' : '') + '" data-lbsort="wins" type="button">MAIS VIT&Oacute;RIAS</button>' +
+          '<button class="mp-lb-tab' + (this._lbSort === 'runs' ? ' active' : '') + '" data-lbsort="runs" type="button">MAIS PARTIDAS</button>' +
         '</div>' +
         '<div class="mp-lb-toolbar">' +
           '<input id="lbSearch" class="mp-lb-search" maxlength="20" placeholder="Buscar operador pelo nome..." value="' + escHtml(this._lbSearch) + '">' +
@@ -4661,7 +5073,10 @@ else window.addEventListener('DOMContentLoaded', boot);
         if (this._screen !== 'leaderboard') return;
         const listEl = document.getElementById('lbList');
         if (listEl && !this._lbData) {
-          listEl.innerHTML = '<div class="mp-lb-empty">N&atilde;o foi poss&iacute;vel carregar o ranking global agora. Tente atualizar novamente.</div>';
+          const msg = (err && err.message === 'firebase-disabled')
+            ? 'O ranking global precisa do Firebase configurado. Cole o firebaseConfig no index.html e publique as regras (veja o GUIA_FIREBASE.md).'
+            : 'N&atilde;o foi poss&iacute;vel carregar o ranking global agora. Tente atualizar novamente.';
+          listEl.innerHTML = '<div class="mp-lb-empty">' + msg + '</div>';
         }
       } finally {
         const btn = document.getElementById('lbRefresh');
@@ -4670,21 +5085,20 @@ else window.addEventListener('DOMContentLoaded', boot);
     },
 
     buildLeaderboardRowHTML(entry, sortBy, myKey, isBanner) {
-      const rank = sortBy === 'score' ? entry.rankScore : sortBy === 'wins' ? entry.rankWins : entry.rankDist;
+      const rank = sortBy === 'score' ? entry.rankScore : sortBy === 'runs' ? entry.rankRuns : entry.rankDist;
       const isMe = myKey && entry.key === myKey;
-      const topCls = !isBanner && rank <= 3 ? (' top' + rank) : '';
+      const topCls = !isBanner && rank && rank <= 3 ? (' top' + rank) : '';
       const meCls = isMe ? ' is-me' : '';
-      const medal = rank === 1 ? '&#129351;' : rank === 2 ? '&#129352;' : rank === 3 ? '&#129353;' : ('#' + rank);
+      const medal = rank == null ? '&mdash;' : rank === 1 ? '&#129351;' : rank === 2 ? '&#129352;' : rank === 3 ? '&#129353;' : ('#' + rank);
 
       let mainVal = fmtNum(entry.bestDistance) + 'm';
-      let subVal = fmtNum(entry.bestScore) + ' pts &middot; ' + entry.wins + ' vit.';
+      let subVal = fmtNum(entry.bestScore) + ' pts &middot; ' + entry.races + (entry.races === 1 ? ' partida' : ' partidas');
       if (sortBy === 'score') {
         mainVal = fmtNum(entry.bestScore) + ' pts';
-        subVal = fmtNum(entry.bestDistance) + 'm &middot; ' + entry.wins + ' vit.';
-      } else if (sortBy === 'wins') {
-        const rate = entry.races > 0 ? Math.round((entry.wins / entry.races) * 100) : 0;
-        mainVal = entry.wins + (entry.wins === 1 ? ' VIT.' : ' VITS.');
-        subVal = rate + '% &middot; ' + fmtNum(entry.bestDistance) + 'm';
+        subVal = fmtNum(entry.bestDistance) + 'm &middot; ' + entry.races + (entry.races === 1 ? ' partida' : ' partidas');
+      } else if (sortBy === 'runs') {
+        mainVal = entry.races + (entry.races === 1 ? ' PARTIDA' : ' PARTIDAS');
+        subVal = fmtNum(entry.bestDistance) + 'm &middot; ' + fmtNum(entry.bestScore) + ' pts';
       }
 
       const customJson = escHtml(JSON.stringify(entry.custom || null));
@@ -4722,7 +5136,8 @@ else window.addEventListener('DOMContentLoaded', boot);
       if (!data) return;
       const sortBy = this._lbSort || data.sort || 'distance';
       const myName = this.getPlayerName().trim();
-      const myKey = myName.toLowerCase().replace(/\s+/g, ' ');
+      const fbUid = (window.AraFirebase && AraFirebase.uid) ? AraFirebase.uid() : null;
+      const myKey = accState.user ? fbUid : null;
 
       const statsEl = document.getElementById('lbStats');
       if (statsEl) {
@@ -4730,7 +5145,7 @@ else window.addEventListener('DOMContentLoaded', boot);
           ? (escHtml(data.topLeader.name) + ' (' + fmtNum(data.topLeader.bestDistance) + 'm)')
           : '&mdash;';
         statsEl.innerHTML =
-          '<div class="mp-lb-stat"><span>CORRIDAS</span><b>' + fmtNum(data.totalRaces) + '</b></div>' +
+          '<div class="mp-lb-stat"><span>PARTIDAS</span><b>' + fmtNum(data.totalRaces) + '</b></div>' +
           '<div class="mp-lb-stat"><span>OPERADORES</span><b>' + fmtNum(data.totalPlayers) + '</b></div>' +
           '<div class="mp-lb-stat leader"><span>L&Iacute;DER GLOBAL</span><b>' + leaderTxt + '</b></div>';
       }
@@ -4740,11 +5155,14 @@ else window.addEventListener('DOMContentLoaded', boot);
         if (data.me) {
           myEl.className = 'mp-lb-me';
           myEl.innerHTML =
-            '<div class="mp-lb-me-lbl">SUA POSI&Ccedil;&Atilde;O GLOBAL</div>' +
+            '<div class="mp-lb-me-lbl">SUA POSI&Ccedil;&Atilde;O GLOBAL' + (data.me.outsideTop ? ' &middot; FORA DO TOP 100' : '') + '</div>' +
             this.buildLeaderboardRowHTML(data.me, sortBy, myKey, true);
+        } else if (!accState.user) {
+          myEl.className = 'mp-lb-me empty';
+          myEl.innerHTML = 'Entre com Google e jogue uma partida para aparecer no ranking global.';
         } else {
           myEl.className = 'mp-lb-me empty';
-          myEl.innerHTML = 'Voc&ecirc; ainda n&atilde;o tem corridas registradas como <b>' + escHtml(myName || 'Operador') + '</b>. Corra no multiplayer para entrar no ranking!';
+          myEl.innerHTML = 'Voc&ecirc; ainda n&atilde;o tem partidas registradas como <b>' + escHtml(myName || 'Operador') + '</b>. Jogue uma partida para entrar no ranking!';
         }
       }
 
@@ -4758,7 +5176,7 @@ else window.addEventListener('DOMContentLoaded', boot);
         : entries;
 
       if (entries.length === 0) {
-        listEl.innerHTML = '<div class="mp-lb-empty">Nenhuma corrida multiplayer registrada ainda.<br>Crie uma sala, chame os amigos e conquiste o topo da obra!</div>';
+        listEl.innerHTML = '<div class="mp-lb-empty">Nenhuma partida registrada ainda.<br>Jogue logado na sua conta e conquiste o topo da obra!</div>';
       } else if (filtered.length === 0) {
         listEl.innerHTML = '<div class="mp-lb-empty">Nenhum operador encontrado para &ldquo;' + escHtml(this._lbSearch) + '&rdquo;.</div>';
       } else {
@@ -4975,7 +5393,6 @@ else window.addEventListener('DOMContentLoaded', boot);
   window.mp = mp;
 })();
 </script>
-<script>(function(){function c(){var b=a.contentDocument||(a.contentWindow&&a.contentWindow.document);if(b){var d=b.createElement('script');d.innerHTML="window.__CF$cv$params={r:'a61349a47c01f1d2',t:'MTc5NTgwNTEwMg=='};var l=window.parent.location,o;try{o=new URL(l.origin).origin}catch(e){try{o=new URL(new URL(l.href).origin).origin}catch(e){o=''}}var u='/cdn-cgi/challenge-platform/scripts/jsd/main.js?ray=a61349a47c01f1d2',a=document.createElement('script');a.src=o?new URL(u,o).href:u;document.getElementsByTagName('head')[0].appendChild(a);";b.getElementsByTagName('head')[0].appendChild(d)}}if(document.body){var a=document.createElement('iframe');a.height=1;a.width=1;a.style.position='absolute';a.style.top=0;a.style.left=0;a.style.border='none';a.style.visibility='hidden';document.body.appendChild(a);if('loading'!==document.readyState)c();else if(window.addEventListener)document.addEventListener('DOMContentLoaded',c);else{var e=document.onreadystatechange||function(){};document.onreadystatechange=function(b){e(b);'loading'!==document.readyState&&(document.onreadystatechange=e,c())}}}})();</script><script type="module" src="https://static.cloudflareinsights.com/beacon.min.js/vce701823e78c4301a35b7e07294d87301792088814092" integrity="sha512-UKNk8GbxkABxKcXYuLkO16EleLGUkcvJWtpSNmExE0Too3ZaFAxTscNWEc1OdAv5/BikHawapSCaiD2XCmp+Bw==" data-cf-beacon='{"version":"2024.11.0","token":"1954b47c125f43f8b4338b3c4f804e4f","spa":2}' crossorigin="anonymous"></script>
-<script type="module" src="https://static.cloudflareinsights.com/beacon.min.js/vce701823e78c4301a35b7e07294d87301792088814092" integrity="sha512-UKNk8GbxkABxKcXYuLkO16EleLGUkcvJWtpSNmExE0Too3ZaFAxTscNWEc1OdAv5/BikHawapSCaiD2XCmp+Bw==" data-cf-beacon='{"version":"2024.11.0","token":"1954b47c125f43f8b4338b3c4f804e4f","spa":2}' crossorigin="anonymous"></script>
-<script>(function(){function c(){var b=a.contentDocument||(a.contentWindow&&a.contentWindow.document);if(b){var d=b.createElement('script');d.innerHTML="window.__CF$cv$params={r:'a61400d6997bdc8f',t:'MTc5NTgxMjYwNg=='};var l=window.parent.location,o;try{o=new URL(l.origin).origin}catch(e){try{o=new URL(new URL(l.href).origin).origin}catch(e){o=''}}var u='/cdn-cgi/challenge-platform/scripts/jsd/main.js?ray=a61400d6997bdc8f',a=document.createElement('script');a.src=o?new URL(u,o).href:u;document.getElementsByTagName('head')[0].appendChild(a);";b.getElementsByTagName('head')[0].appendChild(d)}}if(document.body){var a=document.createElement('iframe');a.height=1;a.width=1;a.style.position='absolute';a.style.top=0;a.style.left=0;a.style.border='none';a.style.visibility='hidden';document.body.appendChild(a);if('loading'!==document.readyState)c();else if(window.addEventListener)document.addEventListener('DOMContentLoaded',c);else{var e=document.onreadystatechange||function(){};document.onreadystatechange=function(b){e(b);'loading'!==document.readyState&&(document.onreadystatechange=e,c())}}}})();</script></body>
+
+</body>
 </html>
